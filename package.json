@@ -1,0 +1,1 @@
+{"name":"forme-firebase","version":"1.0.0","scripts":{"start":"node server.js","seed":"node server.js --seed"},"dependencies":{"express":"^4.21.2","firebase-admin":"^13.0.0","dotenv":"^16.4.5","express-session":"^1.18.1"}}
