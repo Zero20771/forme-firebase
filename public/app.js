@@ -5,6 +5,7 @@ let user = null,
   selected = null;
 let cartProducts = [];
 let selectedCartIds = [];
+let selectedAddressId = "";
 const money = (n) => "RM " + Number(n).toFixed(2),
   esc = (s) =>
     String(s ?? "").replace(
@@ -61,13 +62,13 @@ async function render() {
       : "";
     $("nav").innerHTML =
       user && user.role === "customer"
-        ? '<a href="#shop">Shop</a><a href="#offers">Offers</a><a href="#history">My orders</a><a href="#cart">Shopping Cart</a>'
+        ? '<a href="#shop">Shop</a><a href="#offers">Offers</a><a href="#history">My orders</a><a href="#cart">Shopping Cart</a><div class="nav-dropdown"><a href="#profile" class="nav-account">My Account</a><div class="nav-submenu"><a href="#profile">My Profile</a></div></div>'
         : "";
     $("side").hidden = user?.role !== "admin";
     $("side").innerHTML =
       '<small>MANAGEMENT</small><a href="#analytics">Orders & analytics</a><a href="#orders">Order management</a><a href="#promotions">Promotions</a>';
     if (!user) {
-      view.innerHTML = `<form class="panel login" id="login">${heading("Welcome to FORME", "Sign in to your account")}<label>Email<input name="email" type="email" required></label><label>Password<input name="password" type="password" required></label><button>Sign in</button><p><small>Demo: customer@forme.test or admin@forme.test<br>Password: Demo1234!</small></p></form>`;
+      view.innerHTML = `<form class="panel login" id="login">${heading("Welcome to FORME", "Sign in to your account")}<label>Email<input name="email" type="email" required></label><label>Password<input name="password" type="password" required></label><button>Sign in</button><p>New customer? <a href="#" onclick="showRegister(); return false;">Create an account</a></p><p><small>Demo: customer@forme.test or admin@forme.test<br>Password: Demo1234!</small></p></form>`;
       $("login").onsubmit = (e) => {
         e.preventDefault();
         act(async () => {
@@ -91,6 +92,7 @@ async function render() {
             cart: shoppingCart,
             checkout,
             history: () => orders(false),
+            profile: customerProfile,
           };
     if (user.role === "customer" && /^product\/\d+$/.test(page)) {
       await productDetails(Number(page.split("/")[1]));
@@ -101,6 +103,164 @@ async function render() {
     )();
   });
 }
+
+function showRegister() {
+  view.innerHTML = `<form class="panel login" id="register">
+    ${heading("Create your account", "Verify your email before creating your FORME account")}
+    <label>First name<input name="first_name" maxlength="50" required></label>
+    <label>Last name<input name="last_name" maxlength="50" required></label>
+    <label>Email<input name="email" id="registerEmail" type="email" autocomplete="email" required></label>
+    <div class="actions"><button type="button" class="secondary" id="sendCode">Check Email & Send Code</button><span id="emailStatus" class="muted"></span></div>
+    <div id="otpSection" hidden>
+      <label>6-digit verification code<input id="otpCode" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}"></label>
+      <button type="button" class="secondary" id="verifyCode">Verify Email</button>
+    </div>
+    <p id="verifiedStatus" class="muted" aria-live="polite">Email not verified yet.</p>
+    <label>Password<input name="password" type="password" minlength="6" maxlength="128" required></label>
+    <label>Confirm password<input name="confirm_password" type="password" minlength="6" maxlength="128" required></label>
+    <button type="submit" id="registerButton" disabled>Register</button>
+    <p>Already have an account? <a href="#" onclick="render(); return false;">Sign in</a></p>
+  </form>`;
+
+  let verifiedEmail = "";
+  const emailInput = $("registerEmail");
+  const resetVerification = () => {
+    verifiedEmail = "";
+    $("otpSection").hidden = true;
+    $("verifiedStatus").textContent = "Email not verified yet.";
+    $("registerButton").disabled = true;
+    $("emailStatus").textContent = "";
+  };
+  emailInput.addEventListener("input", resetVerification);
+
+  $("sendCode").onclick = () => act(async () => {
+    const email = emailInput.value.trim().toLowerCase();
+    if (!emailInput.checkValidity()) throw Error("Please enter a valid email address");
+    resetVerification();
+    const result = await api("/register/send-code", "POST", { email });
+    $("otpSection").hidden = false;
+    $("emailStatus").textContent = result.message;
+    $("otpCode").focus();
+  });
+
+  $("verifyCode").onclick = () => act(async () => {
+    const email = emailInput.value.trim().toLowerCase();
+    const result = await api("/register/verify-code", "POST", {
+      email,
+      code: $("otpCode").value.trim(),
+    });
+    verifiedEmail = email;
+    $("verifiedStatus").textContent = "✓ " + result.message;
+    $("verifiedStatus").style.color = "#18794e";
+    $("registerButton").disabled = false;
+  });
+
+  $("register").onsubmit = (e) => {
+    e.preventDefault();
+    act(async () => {
+      const data = Object.fromEntries(new FormData(e.target));
+      data.email = data.email.trim().toLowerCase();
+      if (data.email !== verifiedEmail)
+        throw Error("Please verify the email address you entered");
+      if (data.password !== data.confirm_password)
+        throw Error("Passwords do not match");
+      delete data.confirm_password;
+      await api("/register", "POST", data);
+      user = await api("/login", "POST", {
+        email: data.email,
+        password: data.password,
+      });
+      go("shop");
+      showPopup("Welcome to FORME!", "Your customer account has been created.");
+    });
+  };
+}
+
+async function customerProfile() {
+  const profile = await api("/customer/profile");
+  const avatar = profile.avatar_url
+    ? `<img src="${esc(profile.avatar_url)}" alt="Profile photo" class="avatar-preview" id="avatarPreview">`
+    : `<div class="avatar-placeholder" id="avatarPreview">${esc((profile.first_name || "C").charAt(0).toUpperCase())}</div>`;
+  view.innerHTML =
+    heading("My Account", "Manage your personal information and account details") +
+    `<div class="account-layout">
+      <aside class="account-menu panel">
+        <h3>My Account</h3>
+        <a class="active" href="#profile">My Profile</a>
+      </aside>
+      <section class="account-content">
+        <div class="panel avatar-panel">
+          <div class="avatar-wrap">${avatar}</div>
+          <div class="avatar-details">
+            <h2>Profile Photo</h2>
+            <p class="muted">Upload a JPG, PNG or WebP image (maximum 2 MB).</p>
+            <label class="file-label">Choose Photo<input id="avatarFile" type="file" accept="image/jpeg,image/png,image/webp"></label>
+            <button type="button" class="secondary" id="uploadAvatar">Upload Photo</button>
+          </div>
+        </div>
+        <form class="panel profile-form account-profile-form" id="profileForm">
+          <h2>Personal Information</h2>
+          <div class="profile-fields">
+            <label>First name<input name="first_name" maxlength="50" value="${esc(profile.first_name)}" required></label>
+            <label>Last name<input name="last_name" maxlength="50" value="${esc(profile.last_name)}" required></label>
+            <label>Username<input name="username" minlength="3" maxlength="20" pattern="[A-Za-z0-9_]{3,20}" value="${esc(profile.username)}" placeholder="e.g. kelvin_123" required><small>3-20 characters. Letters, numbers and underscores only.</small></label>
+            <label>Email address<input name="email" type="email" value="${esc(profile.email)}" readonly><small>Email is your login address. Changing it requires a separate verification process.</small></label>
+            <label>Phone number<input name="phone" type="tel" maxlength="25" value="${esc(profile.phone)}" placeholder="e.g. 012-3456789"></label>
+            <label>Gender<select name="gender"><option value="">Prefer not to specify</option><option value="male" ${profile.gender === "male" ? "selected" : ""}>Male</option><option value="female" ${profile.gender === "female" ? "selected" : ""}>Female</option><option value="other" ${profile.gender === "other" ? "selected" : ""}>Other</option><option value="prefer_not_to_say" ${profile.gender === "prefer_not_to_say" ? "selected" : ""}>Prefer not to say</option></select></label>
+            <label>Date of birth<input name="date_of_birth" type="date" max="${new Date().toISOString().slice(0,10)}" value="${esc(profile.date_of_birth)}"></label>
+          </div>
+          <div class="actions">
+            <button type="submit">Save Changes</button>
+            <button type="button" class="danger" onclick="deleteCustomerAccount()">Delete Account</button>
+          </div>
+        </form>
+      </section>
+    </div>`;
+
+  $("uploadAvatar").onclick = () => act(async () => {
+    const file = $("avatarFile").files[0];
+    if (!file) throw Error("Please choose a profile photo first");
+    if (file.size > 2 * 1024 * 1024) throw Error("Avatar image must be 2 MB or smaller");
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type))
+      throw Error("Please select a JPG, PNG or WebP image");
+    const image = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(Error("Could not read the selected image"));
+      reader.readAsDataURL(file);
+    });
+    const result = await api("/customer/avatar", "POST", { image });
+    $("avatarPreview").outerHTML = `<img src="${esc(result.avatar_url)}" alt="Profile photo" class="avatar-preview" id="avatarPreview">`;
+    $("avatarFile").value = "";
+    showPopup("Photo Updated!", result.message);
+  });
+
+  $("profileForm").onsubmit = (e) => {
+    e.preventDefault();
+    act(async () => {
+      const data = Object.fromEntries(new FormData(e.target));
+      delete data.email;
+      const result = await api("/customer/profile", "PUT", data);
+      user.name = data.first_name;
+      $("account").innerHTML = `${esc(user.name)} <button class="secondary" onclick="logout()">Sign out</button>`;
+      showPopup("Profile Updated!", result.message);
+    });
+  };
+}
+
+async function deleteCustomerAccount() {
+  if (!confirm("Delete your customer account? This action cannot be undone. Historical orders will be retained.")) return;
+  await act(async () => {
+    const result = await api("/customer/account", "DELETE");
+    user = null;
+    selectedCartIds = [];
+    cartProducts = [];
+    location.hash = "";
+    await render();
+    msg(result.message);
+  });
+}
+
 async function logout() {
   await act(async () => {
     await api("/logout", "POST");
@@ -660,7 +820,18 @@ async function checkout() {
   }
   view.innerHTML =
     heading("Checkout", "Cart / Shipping & payment / Confirmation") +
-    `<div class="split"><section class="panel"><h2>1. Shipping address</h2><label>Saved delivery address<select id="address">${addresses.map((a) => `<option value="${a.address_id}">${esc(a.recipient_name + " — " + a.address_line + ", " + a.city)}</option>`).join("")}</select></label><h2>2. Payment method</h2><p>Simulated payment — no real charge or card details.</p><label><input style="width:auto" type="checkbox" id="confirm"> Confirm simulated payment</label></section><section class="panel"><h2>Your order</h2>${items.map((i) => line(esc(i.product_name) + " × " + i.quantity, money(i.price * i.quantity))).join("") || "<p>Your cart is empty.</p>"}<label>Promotion code<input id="code"></label><button class="secondary" onclick="applyCode()">Apply</button><div id="quote">${line("Subtotal", money(items.reduce((s, i) => s + i.price * i.quantity, 0)))}</div><button onclick="place()">Place order</button></section></div>`;
+    `<div class="split"><section class="panel"><h2>1. Shipping address</h2><label>Saved delivery address<select id="address"><option value="">Select a delivery address</option>${addresses.map((a) => `<option value="${a.address_id}" ${String(a.address_id) === String(selectedAddressId) ? "selected" : ""}>${esc(a.recipient_name + " — " + a.address_line + ", " + a.city)}</option>`).join("")}</select></label><form id="addressForm"><h3>Add a delivery address</h3><label>Recipient name<input name="recipient_name" maxlength="100" required></label><label>Phone number<input name="recipient_phone" type="tel" maxlength="30" required></label><label>Address<input name="address_line" maxlength="250" required></label><label>City<input name="city" maxlength="80" required></label><label>State<input name="state" maxlength="80" required></label><label>Postcode<input name="postcode" maxlength="20" required></label><label>Country<input name="country" value="Malaysia" maxlength="80" required></label><button type="submit" class="secondary">Save Delivery Address</button></form><h2>2. Payment method</h2><p>Simulated payment — no real charge or card details.</p><label><input style="width:auto" type="checkbox" id="confirm"> Confirm simulated payment</label></section><section class="panel"><h2>Your order</h2>${items.map((i) => line(esc(i.product_name) + " × " + i.quantity, money(i.price * i.quantity))).join("") || "<p>Your cart is empty.</p>"}<label>Promotion code<input id="code"></label><button class="secondary" onclick="applyCode()">Apply</button><div id="quote">${line("Subtotal", money(items.reduce((s, i) => s + i.price * i.quantity, 0)))}</div><button onclick="place()">Place order</button></section></div>`;
+
+  $("addressForm").onsubmit = (e) => {
+    e.preventDefault();
+    act(async () => {
+      const data = Object.fromEntries(new FormData(e.target));
+      const result = await api("/addresses", "POST", data);
+      selectedAddressId = String(result.address.address_id);
+      await checkout();
+      showPopup("Address Saved!", result.message);
+    });
+  };
 }
 async function applyCode() {
     await act(async () => {
@@ -679,6 +850,8 @@ async function applyCode() {
 }
 async function place() {
     await act(async () => {
+        if (!$("address") || !$("address").value)
+            throw Error("Please add or select a delivery address first");
         const r = await api("/orders", "POST", {
             code: $("code").value,
             address_id: Number($("address").value),

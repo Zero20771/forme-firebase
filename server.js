@@ -1,16 +1,21 @@
 require("dotenv").config();
 const express = require("express"),
   session = require("express-session"),
-  admin = require("firebase-admin");
+  admin = require("firebase-admin"),
+  nodemailer = require("nodemailer"),
+  crypto = require("crypto");
 admin.initializeApp({
   credential: admin.credential.applicationDefault(),
   projectId: process.env.FIREBASE_PROJECT_ID,
+  ...(process.env.FIREBASE_STORAGE_BUCKET
+    ? { storageBucket: process.env.FIREBASE_STORAGE_BUCKET }
+    : {}),
 });
 const db = admin.firestore(),
   app = express();
 if (!process.env.SESSION_SECRET || !process.env.FIREBASE_API_KEY)
   throw Error("Configure .env first");
-app.use(express.json());
+app.use(express.json({ limit: "4mb" }));
 app.use(
   session({
     secret: process.env.SESSION_SECRET,
@@ -87,6 +92,311 @@ route("post", "/logout", null, async (r) => {
   await new Promise((ok) => r.session.destroy(ok));
   return { message: "Signed out" };
 });
+
+function customerProfileInput(body) {
+  const first_name = String(body.first_name || "").trim();
+  const last_name = String(body.last_name || "").trim();
+  const email = String(body.email || "").trim().toLowerCase();
+
+  if (!first_name || first_name.length > 50)
+    fail("First name is required and must be 50 characters or fewer");
+  if (!last_name || last_name.length > 50)
+    fail("Last name is required and must be 50 characters or fewer");
+  if (
+    email.length > 254 ||
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+  )
+    fail("Please enter a valid email address");
+
+  return { first_name, last_name, email };
+}
+
+// Email OTP verification. Only a hash of the code is stored in Firestore.
+const otpCollection = col("email_verifications");
+const emailKey = (email) => crypto.createHash("sha256").update(email).digest("hex");
+const otpHash = (email, code) =>
+  crypto.createHmac("sha256", process.env.SESSION_SECRET)
+    .update(email + ":" + code).digest("hex");
+const mailer = () => {
+  const required = ["SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS", "SMTP_FROM"];
+  const missing = required.filter((key) => !process.env[key]);
+  if (missing.length) fail("Email service is not configured. Missing: " + missing.join(", "), 503);
+  return nodemailer.createTransport({
+    host: process.env.SMTP_HOST,
+    port: Number(process.env.SMTP_PORT),
+    secure: process.env.SMTP_SECURE === "true",
+    auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+  });
+};
+
+route("post", "/register/send-code", null, async (r) => {
+  const email = String(r.body.email || "").trim().toLowerCase();
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+    fail("Please enter a valid email address");
+
+  try {
+    await admin.auth().getUserByEmail(email);
+    fail("An account with this email already exists", 409);
+  } catch (e) {
+    if (e.status) throw e;
+    if (e.code !== "auth/user-not-found") throw e;
+  }
+
+  const doc = otpCollection.doc(emailKey(email));
+  const now = Date.now();
+  const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+  const sendState = await db.runTransaction(async (t) => {
+    const snap = await t.get(doc);
+    const previous = snap.data() || {};
+    if (previous.resendAfter && now < previous.resendAfter)
+      fail("Please wait before requesting another verification code", 429);
+    const sameWindow = previous.windowStart && now - previous.windowStart < 3600000;
+    if (sameWindow && (previous.sendCount || 0) >= 5)
+      fail("Too many verification emails. Please try again in an hour", 429);
+    t.set(doc, {
+      email,
+      codeHash: otpHash(email, code),
+      expiresAt: now + 5 * 60 * 1000,
+      resendAfter: now + 60 * 1000,
+      attempts: 0,
+      verified: false,
+      windowStart: sameWindow ? previous.windowStart : now,
+      sendCount: sameWindow ? (previous.sendCount || 0) + 1 : 1,
+    });
+    return true;
+  });
+
+  try {
+    await mailer().sendMail({
+      from: process.env.SMTP_FROM,
+      to: email,
+      subject: "Your FORME verification code",
+      text: `Your FORME verification code is ${code}. It expires in 5 minutes. If you did not request this code, you can ignore this email.`,
+      html: `<div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:24px"><h2>Verify your email</h2><p>Your FORME verification code is:</p><div style="font-size:32px;font-weight:bold;letter-spacing:8px;padding:16px 0">${code}</div><p>This code expires in 5 minutes. Do not share it with anyone.</p></div>`,
+    });
+  } catch (e) {
+    await doc.delete().catch(() => {});
+    console.error("OTP email delivery failed:", e.message);
+    fail("Unable to send verification email. Please check the email service settings", 503);
+  }
+  return { message: "Verification code sent. Please check your email." };
+});
+
+route("post", "/register/verify-code", null, async (r) => {
+  const email = String(r.body.email || "").trim().toLowerCase();
+  const code = String(r.body.code || "").trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail("Please enter a valid email address");
+  if (!/^\d{6}$/.test(code)) fail("Please enter the 6-digit verification code");
+  const doc = otpCollection.doc(emailKey(email));
+  const result = await db.runTransaction(async (t) => {
+    const snap = await t.get(doc);
+    if (!snap.exists) return { error: "Please request a verification code first" };
+    const data = snap.data();
+    if (data.verified && Date.now() <= data.verifiedExpiresAt) return { verified: true };
+    if (Date.now() > data.expiresAt) {
+      t.delete(doc);
+      return { error: "Verification code has expired. Please request a new one" };
+    }
+    if ((data.attempts || 0) >= 5)
+      return { error: "Too many incorrect attempts. Please request a new code", status: 429 };
+    const supplied = Buffer.from(otpHash(email, code), "hex");
+    const expected = Buffer.from(data.codeHash, "hex");
+    const matches = supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
+    if (!matches) {
+      t.update(doc, { attempts: (data.attempts || 0) + 1 });
+      return { error: "Incorrect verification code" };
+    }
+    t.update(doc, { verified: true, verifiedAt: Date.now(), verifiedExpiresAt: Date.now() + 10 * 60 * 1000 });
+    return { verified: true };
+  });
+  if (result.error) fail(result.error, result.status || 400);
+  r.session.verifiedRegistrationEmail = email;
+  return { message: "Email verified successfully" };
+});
+
+// Customer registration: require a verified email before creating Auth/profile/cart.
+route("post", "/register", null, async (r) => {
+  const profile = customerProfileInput(r.body);
+  if (r.session.verifiedRegistrationEmail !== profile.email)
+    fail("Please verify your email address before registering", 403);
+  const verificationRef = otpCollection.doc(emailKey(profile.email));
+  const verification = await verificationRef.get();
+  if (!verification.exists || !verification.data().verified || Date.now() > verification.data().verifiedExpiresAt)
+    fail("Email verification is missing or expired. Please verify again", 403);
+  const password = String(r.body.password || "");
+  if (password.length < 6 || password.length > 128)
+    fail("Password must contain between 6 and 128 characters");
+
+  let user;
+  try {
+    user = await admin.auth().createUser({
+      email: profile.email,
+      password,
+      displayName: profile.first_name + " " + profile.last_name,
+    });
+  } catch (e) {
+    if (e.code === "auth/email-already-exists")
+      fail("An account with this email already exists", 409);
+    throw e;
+  }
+
+  try {
+    const batch = db.batch();
+    batch.set(ref("customer", user.uid), {
+      customer_id: user.uid,
+      ...profile,
+      role: "customer",
+    });
+    batch.set(ref("cart", user.uid), {
+      cart_id: user.uid,
+      customer_id: user.uid,
+    });
+    await batch.commit();
+  } catch (e) {
+    // Avoid leaving an Authentication account without its customer profile.
+    await admin.auth().deleteUser(user.uid).catch(() => {});
+    throw e;
+  }
+
+  await verificationRef.delete().catch(() => {});
+  delete r.session.verifiedRegistrationEmail;
+  return { message: "Customer account created successfully" };
+});
+
+route("get", "/customer/profile", "customer", async (r) => {
+  const customer = await read("customer", uid(r));
+  if (!customer) fail("Customer profile not found", 404);
+  return {
+    first_name: customer.first_name || "",
+    last_name: customer.last_name || "",
+    email: customer.email || "",
+    username: customer.username || "",
+    phone: customer.phone || "",
+    gender: customer.gender || "",
+    date_of_birth: customer.date_of_birth || "",
+    avatar_url: customer.avatar_url || "",
+  };
+});
+
+route("put", "/customer/profile", "customer", async (r) => {
+  const customerId = uid(r);
+  const customer = await read("customer", customerId);
+  if (!customer) fail("Customer profile not found", 404);
+
+  const first_name = String(r.body.first_name || "").trim();
+  const last_name = String(r.body.last_name || "").trim();
+  const username = String(r.body.username || "").trim();
+  const username_lower = username.toLowerCase();
+  const phone = String(r.body.phone || "").trim();
+  const gender = String(r.body.gender || "").trim();
+  const date_of_birth = String(r.body.date_of_birth || "").trim();
+
+  if (!first_name || first_name.length > 50)
+    fail("First name is required and must be 50 characters or fewer");
+  if (!last_name || last_name.length > 50)
+    fail("Last name is required and must be 50 characters or fewer");
+  if (!/^[A-Za-z0-9_]{3,20}$/.test(username))
+    fail("Username must be 3-20 characters and use only letters, numbers or underscores");
+  if (phone.length > 25 || (phone && !/^\+?[0-9 ()-]{7,25}$/.test(phone)))
+    fail("Please enter a valid phone number");
+  if (!["", "male", "female", "other", "prefer_not_to_say"].includes(gender))
+    fail("Please select a valid gender option");
+  if (date_of_birth) {
+    const parsed = new Date(date_of_birth + "T00:00:00Z");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date_of_birth) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date_of_birth || date_of_birth > new Date().toISOString().slice(0, 10))
+      fail("Please enter a valid date of birth");
+  }
+
+  const usernameMatches = await col("customer").where("username_lower", "==", username_lower).get();
+  if (usernameMatches.docs.some((doc) => doc.id !== customerId))
+    fail("This username is already taken", 409);
+
+  const profile = {
+    first_name,
+    last_name,
+    username,
+    username_lower,
+    phone,
+    gender,
+    date_of_birth,
+  };
+  await admin.auth().updateUser(customerId, {
+    displayName: first_name + " " + last_name,
+  });
+  await ref("customer", customerId).update(profile);
+  r.session.user.name = first_name;
+  return { message: "Customer profile updated successfully", profile };
+});
+
+// Customer avatar upload uses Firebase Storage. Only image files up to 2 MB are accepted.
+route("post", "/customer/avatar", "customer", async (r) => {
+  if (!process.env.FIREBASE_STORAGE_BUCKET)
+    fail("Avatar upload is not configured yet. Set FIREBASE_STORAGE_BUCKET in .env and enable Firebase Storage.", 503);
+  const dataUrl = String(r.body.image || "");
+  const match = dataUrl.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
+  if (!match) fail("Please select a JPG, PNG or WebP image");
+  const mimeType = match[1];
+  const buffer = Buffer.from(match[2], "base64");
+  if (!buffer.length || buffer.length > 2 * 1024 * 1024)
+    fail("Avatar image must be 2 MB or smaller");
+
+  const customerId = uid(r);
+  const customer = await read("customer", customerId);
+  if (!customer) fail("Customer profile not found", 404);
+  const extension = mimeType === "image/jpeg" ? "jpg" : mimeType.split("/")[1];
+  const objectPath = `customer-avatars/${customerId}.${extension}`;
+  const bucket = admin.storage().bucket();
+  const file = bucket.file(objectPath);
+  const downloadToken = crypto.randomUUID();
+  await file.save(buffer, {
+    resumable: false,
+    metadata: {
+      contentType: mimeType,
+      metadata: { firebaseStorageDownloadTokens: downloadToken },
+    },
+  });
+  const avatar_url = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(objectPath)}?alt=media&token=${downloadToken}`;
+  await ref("customer", customerId).update({ avatar_url, avatar_path: objectPath });
+  if (customer.avatar_path && customer.avatar_path !== objectPath)
+    await bucket.file(customer.avatar_path).delete().catch(() => {});
+  return { message: "Profile photo updated successfully", avatar_url };
+});
+
+route("delete", "/customer/account", "customer", async (r) => {
+  const customerId = uid(r);
+  const orders = await list(
+    col("orders").where("customer_id", "==", customerId),
+  );
+  if (orders.some((o) => ["Pending", "Processing", "Shipped"].includes(o.status)))
+    fail("Please resolve your active orders before deleting your account");
+
+  const [items, addresses] = await Promise.all([
+    list(col("cart_item").where("cart_id", "==", customerId)),
+    list(col("address").where("customer_id", "==", customerId)),
+  ]);
+
+  // Remove the Firebase Authentication account first. Historical orders and
+  // order items are deliberately retained for the store's transaction records.
+  const customer = await read("customer", customerId);
+  if (customer?.avatar_path && process.env.FIREBASE_STORAGE_BUCKET)
+    await admin.storage().bucket().file(customer.avatar_path).delete().catch(() => {});
+  await admin.auth().deleteUser(customerId);
+
+  const batch = db.batch();
+  items.forEach((item) =>
+    batch.delete(ref("cart_item", customerId + "_" + item.product_id)),
+  );
+  addresses.forEach((address) =>
+    batch.delete(ref("address", address.address_id)),
+  );
+  batch.delete(ref("cart", customerId));
+  batch.delete(ref("customer", customerId));
+  await batch.commit();
+
+  await new Promise((resolve) => r.session.destroy(() => resolve()));
+  return { message: "Customer account deleted successfully" };
+});
+
 route("get", "/products", "customer", async () => {
   const p = await list(col("product"));
   return Promise.all(
@@ -129,6 +439,56 @@ route("put", "/cart/:id", "customer", (r) =>
 route("get", "/addresses", "customer", (r) =>
   list(col("address").where("customer_id", "==", uid(r))),
 );
+route("post", "/addresses", "customer", async (r) => {
+  const address = {
+    recipient_name: String(r.body.recipient_name || "").trim(),
+    recipient_phone: String(r.body.recipient_phone || "").trim(),
+    address_line: String(r.body.address_line || "").trim(),
+    city: String(r.body.city || "").trim(),
+    state: String(r.body.state || "").trim(),
+    postcode: String(r.body.postcode || "").trim(),
+    country: String(r.body.country || "").trim(),
+  };
+  const limits = {
+    recipient_name: 100,
+    recipient_phone: 30,
+    address_line: 250,
+    city: 80,
+    state: 80,
+    postcode: 20,
+    country: 80,
+  };
+  for (const [field, value] of Object.entries(address)) {
+    if (!value || value.length > limits[field])
+      fail(`${field.replaceAll("_", " ")} is required and must be ${limits[field]} characters or fewer`);
+  }
+
+  const customerId = uid(r);
+  const existing = await list(
+    col("address").where("customer_id", "==", customerId),
+  );
+  const addressId = await db.runTransaction(async (t) => {
+    const counterRef = ref("counters", "address");
+    const counter = await t.get(counterRef);
+    const existingMax = existing.reduce(
+      (max, item) => Math.max(max, Number(item.address_id) || 0),
+      0,
+    );
+    const id = Math.max(counter.data()?.value || 0, existingMax) + 1;
+    t.set(counterRef, { value: id });
+    t.set(ref("address", id), {
+      address_id: id,
+      customer_id: customerId,
+      ...address,
+      is_default: existing.length === 0,
+    });
+    return id;
+  });
+  return {
+    message: "Delivery address saved successfully",
+    address: { address_id: addressId, customer_id: customerId, ...address },
+  };
+});
 route("get", "/promotions", "any", async (r) =>
   (await list(col("promotion")))
     .filter((p) => r.session.user.role === "admin" || valid(p))
