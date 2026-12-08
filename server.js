@@ -1,4 +1,5 @@
 require("dotenv").config();
+const { createHash } = require("node:crypto");
 const express = require("express"),
   session = require("express-session"),
   admin = require("firebase-admin"),
@@ -59,6 +60,11 @@ const today = () =>
     new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10),
   uid = (r) => r.session.user.id;
 const valid = (p) => p.is_active && p.expiry_date >= today();
+const isCalendarDate = (value) =>
+  typeof value === "string" &&
+  /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+  Number.isFinite(Date.parse(value)) &&
+  new Date(value).toISOString().slice(0, 10) === value;
 route("post", "/login", null, async (r) => {
   const response = await fetch(
     "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=" +
@@ -425,7 +431,7 @@ async function cartItems(r, t = db) {
 route("get", "/cart", "customer", (r) => cartItems(r));
 route("put", "/cart/:id", "customer", (r) =>
   db.runTransaction(async (t) => {
-    const q = Number(r.body.quantity),
+    const q = r.body?.quantity,
       id = Number(r.params.id);
     if (!Number.isSafeInteger(q) || q < 0) fail("Invalid quantity");
     const p = await read("inventory", id, t);
@@ -495,22 +501,26 @@ route("get", "/promotions", "any", async (r) =>
     .map((p) => ({ ...p, valid: valid(p) })),
 );
 function promoInput(b) {
-  const promotion_code = String(b.promotion_code || "")
-      .trim()
-      .toUpperCase(),
-    percentage = Number(b.percentage),
-    expiry_date = String(b.expiry_date || "");
+  const promotion_code = typeof b?.promotion_code === "string"
+    ? b.promotion_code.trim().toUpperCase()
+    : "";
+  const rawPercentage = b?.percentage;
+  const percentage = typeof rawPercentage === "string" &&
+    /^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(rawPercentage.trim())
+    ? Number(rawPercentage)
+    : rawPercentage;
+  const expiry_date = b?.expiry_date;
+  if (!/^[A-Z0-9_-]{1,30}$/.test(promotion_code))
+    fail("Enter a code with 1 to 30 letters, numbers, underscores or hyphens");
   if (
-    !/^[A-Z0-9_-]{1,30}$/.test(promotion_code) ||
     !Number.isFinite(percentage) ||
-    percentage <= 0 ||
+    percentage < 0.01 ||
     percentage > 100 ||
-    !/^\d{4}-\d{2}-\d{2}$/.test(expiry_date) ||
-    !Number.isFinite(Date.parse(expiry_date)) ||
-    new Date(expiry_date).toISOString().slice(0, 10) !== expiry_date ||
-    expiry_date < today()
+    Number(percentage.toFixed(2)) !== percentage
   )
-    fail("Invalid code, discount or expiry date");
+    fail("Enter a discount from 0.01% to 100% with at most two decimal places");
+  if (!isCalendarDate(expiry_date) || expiry_date < today())
+    fail("Enter a valid expiry date of today or later");
   return { promotion_code, percentage, expiry_date };
 }
 async function savePromo(r, edit) {
@@ -565,33 +575,8 @@ route("delete", "/promotions/:id", "admin", (r) =>
   }),
 );
 async function quote(r, t = db) {
-const allItems = await cartItems(r, t);
-
-const selectedIds = r.body.selected_items;
-
-if (
-    !Array.isArray(selectedIds) ||
-    selectedIds.length === 0 ||
-    !selectedIds.every(id =>
-        Number.isSafeInteger(id) && id > 0
-    )
-) {
-    fail("Please select products to purchase");
-}
-
-const uniqueIds = [...new Set(selectedIds)];
-
-const items = allItems.filter(
-    i => uniqueIds.includes(Number(i.product_id))
-);
-
-if (items.length !== uniqueIds.length) {
-    fail("Some selected products are no longer in your cart");
-}
-
-if (!items.length) {
-    fail("No products selected");
-}
+  const items = await cartItems(r, t);
+  if (!items.length) fail("Cart is empty");
   if (items.some((i) => i.quantity > i.stock || i.quantity <= 0))
     fail("Insufficient stock");
   let promo = null;
@@ -610,7 +595,13 @@ if (!items.length) {
       0,
     ),
     discount = Math.round((cents * (promo?.percentage || 0)) / 100);
+  const signature = createHash('sha256').update(JSON.stringify({
+    items: items.map(i => [i.product_id, i.quantity, Math.round(i.price * 100)]).sort((a,b) => Number(a[0]) - Number(b[0])),
+    promo: promo ? [promo.promotion_id, promo.promotion_code, promo.percentage] : null,
+    cents, discount
+  })).digest('hex');
   return {
+    signature,
     items,
     promo,
     subtotal: cents / 100,
@@ -624,14 +615,20 @@ route("post", "/orders", "customer", (r) =>
     if (r.body.confirm !== true) fail("Confirm simulated payment");
     const a = await read("address", r.body.address_id, t);
     if (!a || a.customer_id !== uid(r)) fail("Select your delivery address");
-    const q = await quote(r, t),
-      counter = await next("orders", t),
+    const q = await quote(r, t);
+    if (!Number.isSafeInteger(r.body.expected_total_cents) ||
+        r.body.expected_total_cents !== Math.round(q.total * 100) ||
+        r.body.expected_quote !== q.signature)
+      fail('Order details changed. Please review and confirm again.', 409);
+    const counter = await next("orders", t),
       id = counter.id;
     counter.write();
     t.set(ref("orders", id), {
       order_id: id,
       customer_id: uid(r),
       promotion_id: q.promo?.promotion_id ?? null,
+      promotion_code_snapshot: q.promo?.promotion_code ?? null,
+      promotion_percentage_snapshot: q.promo?.percentage ?? 0,
       address_id: a.address_id,
       date:
         today() +
@@ -726,11 +723,7 @@ route("delete", "/orders/:id", "any", (r) =>
 );
 route("get", "/analytics", "admin", async (r) => {
   const { start, end } = r.query;
-  if (
-    !/^\d{4}-\d{2}-\d{2}$/.test(start || "") ||
-    !/^\d{4}-\d{2}-\d{2}$/.test(end || "") ||
-    start > end
-  )
+  if (!isCalendarDate(start) || !isCalendarDate(end) || start > end)
     fail("Invalid date range");
   const orders = (
       await list(col("orders").where("status", "==", "Delivered"))
