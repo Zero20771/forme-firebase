@@ -3,8 +3,6 @@ const $ = (id) => document.getElementById(id),
 let user = null,
   promos = [],
   selected = null;
-let cartProducts = [];
-let selectedCartIds = [];
 const money = (n) => "RM " + Number(n).toFixed(2),
   esc = (s) =>
     String(s ?? "").replace(
@@ -25,7 +23,7 @@ async function api(path, method = "GET", body) {
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const d = await r.json();
-  if (!r.ok) throw Error(d.error);
+  if (!r.ok) throw Object.assign(Error(d.error), { status: r.status });
   return d;
 }
 function msg(t, error = false) {
@@ -41,8 +39,8 @@ async function act(fn) {
   }
 }
 function go(p) {
-  location.hash = p;
   if (location.hash === "#" + p) render();
+  else location.hash = p;
 }
 function heading(t, s) {
   return `<h1>${t}</h1><p class="muted">${s}</p>`;
@@ -53,6 +51,9 @@ function table(h, r) {
 function line(a, b) {
   return `<div class="line"><span>${a}</span><strong>${b}</strong></div>`;
 }
+function home() {
+  view.innerHTML = `<section class="brand-hero"><div><span class="brand-label">THE EVERYDAY COLLECTION</span><h1>Less, but better.</h1><p>Thoughtfully selected essentials for your everyday lifestyle. Discover simplicity, functionality and style with FORME.</p><button onclick="go('${user ? 'shop' : 'login'}')">${user ? 'Explore collection' : 'Sign in to shop'} →</button></div><div class="brand-art" aria-hidden="true">FORME</div></section><section class="brand-about"><span class="brand-label">OUR PHILOSOPHY</span><h2>Made for everyday living.</h2><p>FORME brings practical, stylish products together in a convenient online shopping experience.</p></section><section class="brand-benefits"><h2>Why FORME?</h2><div class="brand-grid"><article class="brand-card"><h3>Quality products</h3><p>Essentials for everyday needs.</p></article><article class="brand-card"><h3>Exclusive offers</h3><p>Discover promotions and discounts.</p></article><article class="brand-card"><h3>Easy shopping</h3><p>Shop and manage orders conveniently.</p></article></div></section>`;
+}
 async function render() {
   await act(async () => {
     user = await api("/me");
@@ -61,11 +62,14 @@ async function render() {
       : "";
     $("nav").innerHTML =
       user && user.role === "customer"
-        ? '<a href="#shop">Shop</a><a href="#offers">Offers</a><a href="#history">My orders</a><a href="#cart">Shopping Cart</a>'
-        : "";
+        ? '<a href="#home">Home</a><a href="#shop">Shop</a><a href="#offers">Offers</a><a href="#history">My orders</a><a href="#cart">Cart</a>'
+        : !user ? '<a href="#home">Home</a><a href="#login">Login</a>' : "";
     $("side").hidden = user?.role !== "admin";
     $("side").innerHTML =
       '<small>MANAGEMENT</small><a href="#analytics">Orders & analytics</a><a href="#orders">Order management</a><a href="#promotions">Promotions</a>';
+    const route = location.hash || "#home";
+    document.querySelectorAll("#nav a, #side a").forEach(a => { if (a.getAttribute("href") === route) a.setAttribute("aria-current", "page"); });
+    if (user?.role !== "admin" && route === "#home") { home(); return; }
     if (!user) {
       view.innerHTML = `<form class="panel login" id="login">${heading("Welcome to FORME", "Sign in to your account")}<label>Email<input name="email" type="email" required></label><label>Password<input name="password" type="password" required></label><button>Sign in</button><p><small>Demo: customer@forme.test or admin@forme.test<br>Password: Demo1234!</small></p></form>`;
       $("login").onsubmit = (e) => {
@@ -85,13 +89,7 @@ async function render() {
     const pages =
       user.role === "admin"
         ? { analytics, orders: () => orders(true), promotions }
-        : {
-            shop,
-            offers,
-            cart: shoppingCart,
-            checkout,
-            history: () => orders(false),
-          };
+        : { shop, offers, cart, checkout, history: () => orders(false) };
     if (user.role === "customer" && /^product\/\d+$/.test(page)) {
       await productDetails(Number(page.split("/")[1]));
       return;
@@ -104,8 +102,6 @@ async function render() {
 async function logout() {
   await act(async () => {
     await api("/logout", "POST");
-    selectedCartIds = [];
-    cartProducts = [];
     go("login");
   });
 }
@@ -119,35 +115,34 @@ function picture(x) {
   return `<img class="product-image" src="${esc(productImage(x))}" alt="${esc(x.product_name)}" onerror="this.onerror=null;this.src='/images/placeholder.svg'">`;
 }
 async function shop() {
-  const products = await api("/products");
+    const products = await api('/products');
 
-  view.innerHTML =
-    heading("Everyday essentials", "Shop the FORME collection") +
-    `
+    view.innerHTML = heading(
+        'Everyday essentials',
+        'Shop the FORME collection'
+    ) + `
         <div class="grid">
-            ${products
-              .map(
-                (p) => `
+            ${products.map(p => `
                 <div class="card product-card">
 
                     <img
                         class="product-image"
                         src="/images/product-${p.product_id}.png"
                         alt="${esc(p.product_name)}"
-                        onclick="productDetails(${p.product_id})"
+                        onclick="go('product/${p.product_id}')"
                     >
 
                     <h2>${esc(p.product_name)}</h2>
 
                     <strong>${money(p.price)}</strong>
 
-                    <p class="${p.quantity > 0 ? "in-stock" : "out-of-stock"}">
+                    <p class="${p.quantity > 0
+                        ? 'in-stock'
+                        : 'out-of-stock'}">
 
-                        ${
-                          p.quantity > 0
-                            ? p.quantity + " in stock"
-                            : "Out of stock"
-                        }
+                        ${p.quantity > 0
+                            ? p.quantity + ' in stock'
+                            : 'Out of stock'}
 
                     </p>
 
@@ -155,189 +150,141 @@ async function shop() {
 
                         <button
                             class="detail-button"
-                            onclick="productDetails(${p.product_id})">
+                            onclick="go('product/${p.product_id}')">
                             View Details
                         </button>
 
                         <button
-                            onclick="quickOrder(${p.product_id})"
-                            ${p.quantity > 0 ? "" : "disabled"}>
+                            onclick="quickOrder(${p.product_id}, this)"
+                            ${p.quantity > 0 ? '' : 'disabled'}>
 
-                            ${p.quantity > 0 ? "Order Now" : "Unavailable"}
+                            ${p.quantity > 0
+                                ? 'Order Now'
+                                : 'Unavailable'}
 
                         </button>
 
                     </div>
 
                 </div>
-            `,
-              )
-              .join("")}
+            `).join('')}
         </div>
     `;
 }
-
-async function quickOrder(id) {
-    await act(async () => {
-        const [products, items] = await Promise.all([
-            api("/products"),
-            api("/cart")
-        ]);
-
-        const p = products.find(
-            i => Number(i.product_id) === id
-        );
-
-        if (!p || p.quantity <= 0) {
-            await shop();
-
-            showPopup(
-                "Out of Stock!",
-                "This product is unavailable.",
-                "error"
-            );
-
-            return;
-        }
-
-        const existing = Number(
-            items.find(
-                i => Number(i.product_id) === id
-            )?.quantity || 0
-        );
-
-        const quantity = Math.max(existing, 1);
-
-        if (quantity > p.quantity) {
-            showPopup(
-                "Insufficient Stock!",
-                "Please adjust your cart quantity.",
-                "error"
-            );
-
-            return;
-        }
-
-        await api("/cart/" + id, "PUT", {
-            quantity: quantity
-        });
-
-        selectedCartIds = [id];
-
-        go("checkout");
+async function quickOrder(id, trigger) {
+  if ($("quickOrderDialog")) return;
+  trigger.disabled = true;
+  try {
+    const [products, items] = await Promise.all([api("/products"), api("/cart")]);
+    if (!trigger.isConnected || $("quickOrderDialog")) return;
+    const product = products.find(item => Number(item.product_id) === id);
+    const stock = Number(product?.quantity);
+    if (!(stock > 0)) throw Error("This product is out of stock.");
+    const existing = Number(items.find(item => Number(item.product_id) === id)?.quantity ?? 0);
+    const dialog = document.createElement("dialog");
+    dialog.id = "quickOrderDialog";
+    dialog.className = "quick-order-dialog";
+    dialog.setAttribute("aria-labelledby", "quickOrderTitle");
+    dialog.innerHTML = `<form>
+      <h2 id="quickOrderTitle">${esc(product.product_name)}</h2>
+      <label>Quantity<input name="quantity" type="number" min="1" max="${stock}"
+        step="1" value="${existing || 1}" required autofocus></label>
+      <p class="muted">${stock} available</p>
+      <div role="alert"></div>
+      <div class="actions">
+        <button type="button" class="secondary">Cancel</button>
+        <button type="submit">Continue to payment</button>
+      </div>
+    </form>`;
+    const form = dialog.querySelector("form");
+    const input = form.elements.quantity;
+    const cancel = form.querySelector('[type="button"]');
+    const submit = form.querySelector('[type="submit"]');
+    const errorMessage = form.querySelector('[role="alert"]');
+    cancel.onclick = () => dialog.close();
+    dialog.addEventListener("cancel", event => {
+      if (submit.disabled) event.preventDefault();
     });
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      if (trigger.isConnected) trigger.focus();
+    }, { once: true });
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (submit.disabled || !input.reportValidity()) return;
+      const quantity = input.valueAsNumber;
+      if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > stock) return;
+      input.disabled = cancel.disabled = submit.disabled = true;
+      errorMessage.textContent = "";
+      try {
+        if (quantity !== existing) await api("/cart/" + id, "PUT", { quantity });
+        dialog.close();
+        go("checkout");
+      } catch (error) {
+        errorMessage.textContent = error.message;
+      } finally {
+        input.disabled = cancel.disabled = submit.disabled = false;
+        if (dialog.open) input.focus();
+      }
+    };
+    document.body.append(dialog);
+    dialog.showModal();
+  } catch (error) {
+    if (trigger.isConnected) msg(error.message, true);
+  } finally {
+    trigger.disabled = false;
+  }
 }
-
-
-
 async function productDetails(id) {
+  const page = location.hash;
   const [products, items] = await Promise.all([api("/products"), api("/cart")]);
-
+  if (location.hash !== page) return;
   const x = products.find((p) => Number(p.product_id) === id);
-
   if (!x) {
-    view.innerHTML = `
-            <p>Product not found.</p>
-            <a href="#shop">Back to shop</a>
-        `;
+    view.innerHTML =
+      '<p>Product not found.</p><a href="#shop">Back to shop</a>';
     return;
   }
-
   const existing = Number(
     items.find((i) => Number(i.product_id) === id)?.quantity || 0,
   );
-
-  const available = Math.max(0, Number(x.quantity));
-
-  const initialQty = available ? Math.min(existing || 1, available) : 0;
-
-  view.innerHTML = `
-        <p>
-            <a href="#shop">← Back to shop</a>
-        </p>
-
-        <section class="panel product-detail">
-
-            ${picture(x)}
-
-            <div>
-                <small>FORME COLLECTION · SKU ${id}</small>
-
-                <h1>${esc(x.product_name)}</h1>
-
-                <p class="product-price">
-                    ${money(x.price)}
-                </p>
-
-                <p>${esc(x.description)}</p>
-
-                <p class="${available > 0 ? "in-stock" : "out-of-stock"}">
-
-                    ${available > 0 ? available + " in stock" : "Out of stock"}
-                </p>
-
-                <p>${existing} in your cart</p>
-
-                <form id="productForm">
-
-                    <label>
-                        Order quantity
-
-                        <input
-                            id="productQty"
-                            type="number"
-                            min="1"
-                            max="${available}"
-                            value="${initialQty}"
-                            required
-                            ${available ? "" : "disabled"}
-                        >
-                    </label>
-
-                    <p>
-                        Subtotal:
-                        <strong id="productSubtotal">
-                            ${money(initialQty * x.price)}
-                        </strong>
-                    </p>
-
-                    <button ${available ? "" : "disabled"}>
-                        ${available ? "Update Cart" : "Out of Stock"}
-                    </button>
-                    <a href="#cart">View Shopping Cart</a>
-
-
-
-                </form>
-            </div>
-        </section>
-    `;
-
-  const q = $("productQty");
-
+  const stock = Number(x.quantity);
+  const quantity = existing || (stock > 0 ? 1 : 0);
+  const canSave = existing > 0 || stock > 0;
+  view.innerHTML = `<p><a href="#shop">← Back to shop</a></p>
+    <section class="panel product-detail">${picture(x)}<div>
+    <small>FORME COLLECTION · SKU ${id}</small><h1>${esc(x.product_name)}</h1>
+    <p class="product-price">${money(x.price)}</p><p>${esc(x.description)}</p>
+    <p>${stock} in stock · ${existing} in your cart</p>
+    <form id="productForm"><label>Cart quantity<input id="productQty" type="number"
+      min="${existing ? 0 : 1}" max="${stock}" step="1" value="${quantity}"
+      required ${canSave ? "" : "disabled"}></label>
+    <p>Subtotal: <strong id="productSubtotal">${money(x.price * quantity)}</strong></p>
+    <div class="actions"><button ${canSave ? "" : "disabled"}>${existing ? "Update cart" : "Add to cart"}</button>
+    <a href="#cart">View cart</a></div></form></div></section>`;
+  const form = $("productForm"), q = $("productQty"), save = form.querySelector("button");
   q.oninput = () => {
-    $("productSubtotal").textContent = money(Number(q.value) * Number(x.price));
+    $("productSubtotal").textContent = money((q.valueAsNumber || 0) * x.price);
   };
-
-  $("productForm").onsubmit = (e) => {
+  form.onsubmit = (e) => {
     e.preventDefault();
-
+    if (save.disabled) return;
+    const n = q.valueAsNumber;
     act(async () => {
-      const n = Number(q.value);
-
-      if (!Number.isInteger(n) || n < 1 || n > available) {
-        throw Error("Invalid quantity");
+      if (!Number.isSafeInteger(n) || n < Number(q.min) || n > stock)
+        throw Error("Enter a whole quantity within available stock");
+      save.disabled = q.disabled = true;
+      try {
+        if (n !== existing) await api("/cart/" + id, "PUT", { quantity: n });
+        if ($("productForm") !== form || location.hash !== page) return;
+        await productDetails(id);
+        if (location.hash === page) msg(n ? "Cart updated." : "Item removed.");
+      } finally {
+        save.disabled = q.disabled = false;
       }
-
-      const r = await api("/cart/" + id, "PUT", { quantity: n });
-
-      await productDetails(id);
-
-      showPopup("Cart Updated!", r.message);
     });
   };
 }
-
 async function offers() {
   const p = await api("/promotions");
   view.innerHTML =
@@ -356,347 +303,178 @@ async function copyCode(id) {
     msg("Code copied");
   });
 }
-
-async function shoppingCart() {
-  cartProducts = await api("/cart");
-  selectedCartIds = selectedCartIds.filter((id) =>
-    cartProducts.some((i) => Number(i.product_id) === id),
-  );
-  view.innerHTML =
-    heading("Shopping Cart", "Select the products you wish to purchase") +
-    `
-        <div class="cart-layout">
-
-            <section class="panel">
-
-                <div class="cart-header">
-                    <label>
-                        <input
-                            type="checkbox"
-                            id="selectAll"
-                            onchange="toggleAllCart(this.checked)"
-                        >
-                        Select All
-                    </label>
-                </div>
-
-                ${
-                  cartProducts
-                    .map(
-                      (i) => `
-                    <div class="cart-item">
-
-                        <input
-                            type="checkbox"
-                            class="cart-checkbox"
-                            value="${i.product_id}"
-                            ${
-                              selectedCartIds.includes(Number(i.product_id))
-                                ? "checked"
-                                : ""
-                            }
-                            onchange="calculateSubtotal()"
-                        >
-
-                        ${picture(i)}
-
-                        <div class="cart-info">
-
-                            <h3>${esc(i.product_name)}</h3>
-
-                            <p>${money(i.price)} / unit</p>
-
-                            <p class="${
-                              i.stock > 0 ? "in-stock" : "out-of-stock"
-                            }">
-
-                                ${
-                                  i.stock > 0
-                                    ? i.stock + " in stock"
-                                    : "Out of stock"
-                                }
-
-                            </p>
-
-                            <div class="cart-quantity">
-
-                                <button
-                                    onclick="changeCartQuantity(
-                                        ${i.product_id}, -1
-                                    )"
-                                    ${i.quantity <= 1 ? "disabled" : ""}>
-                                    -
-                                </button>
-
-                                <input
-                                    type="number"
-                                    min="1"
-                                    max="${i.stock}"
-                                    value="${i.quantity}"
-                                    onchange="updateCartQuantity(
-                                        ${i.product_id},
-                                        this.value
-                                    )"
-                                    ${i.stock <= 0 ? "disabled" : ""}
-                                >
-
-                                <button
-                                    onclick="changeCartQuantity(
-                                        ${i.product_id}, 1
-                                    )"
-                                    ${i.quantity >= i.stock ? "disabled" : ""}>
-                                    +
-                                </button>
-
-                            </div>
-
-                        </div>
-
-                        <div class="cart-price">
-
-                            <strong>
-                                ${money(i.price * i.quantity)}
-                            </strong>
-
-                            <button
-                                class="danger"
-                                onclick="removeCartItem(
-                                    ${i.product_id}
-                                )">
-                                Remove
-                            </button>
-
-                        </div>
-
-                    </div>
-
-                `,
-                    )
-                    .join("") ||
-                  `
-                    <p>Your shopping cart is empty.</p>
-                    <a href="#shop">Continue Shopping</a>
-                `
-                }
-
-            </section>
-
-            <section class="panel cart-summary">
-
-                <h2>Order Summary</h2>
-
-                <div class="line">
-                    <span>Selected Products</span>
-                    <strong id="selectedCount">0</strong>
-                </div>
-
-                <div class="line">
-                    <span>Total Quantity</span>
-                    <strong id="selectedQuantity">0</strong>
-                </div>
-
-                <div class="line">
-                    <span>Subtotal</span>
-                    <strong id="cartSubtotal">
-                        RM 0.00
-                    </strong>
-                </div>
-
-                <button
-                    id="checkoutButton"
-                    onclick="proceedToCheckout()"
-                    disabled>
-                    Proceed to Checkout
-                </button>
-
-                <a href="#shop">Continue Shopping</a>
-
-            </section>
-
+async function cart() {
+  let [items, products] = await Promise.all([api("/cart"), api("/products")]);
+  if (location.hash !== "#cart") return;
+  const productById = new Map(products.map(product => [Number(product.product_id), product]));
+  view.innerHTML = `<h1>Cart</h1>
+    <section class="panel cart-panel" aria-label="Shopping cart">
+      <div id="cartItems"></div>
+      <div class="cart-footer">
+        <a href="#shop">Continue shopping</a>
+        <div class="cart-totals">
+          <p id="cartSubtotal" aria-live="polite"></p>
+          <button id="cartCheckout" type="button">Proceed to checkout</button>
         </div>
-    `;
+      </div>
+    </section>`;
+  const list = $("cartItems"), subtotal = $("cartSubtotal"), checkoutButton = $("cartCheckout");
+  let busy = false;
 
-  calculateSubtotal();
-}
+  function renderItems() {
+    list.innerHTML = items.map(item => {
+      const id = Number(item.product_id);
+      const name = esc(item.product_name);
+      const quantity = Number(item.quantity);
+      const stock = Number(item.stock);
+      return `<article class="cart-row" data-product="${id}" tabindex="-1">
+        ${picture(productById.get(id) ?? item)}
+        <div class="cart-item-info">
+          <h2><a href="#product/${id}">${name}</a></h2>
+          <p class="muted">${money(item.price)} each</p>
+          <div class="cart-quantity">
+            <button class="secondary" type="button" data-action="decrease"
+              aria-label="Decrease quantity for ${name}" ${quantity <= 1 ? "disabled" : ""}>−</button>
+            <span>${quantity}</span>
+            <button class="secondary" type="button" data-action="increase"
+              aria-label="Increase quantity for ${name}" ${quantity >= stock ? "disabled" : ""}>+</button>
+            <button class="secondary cart-delete" type="button" data-action="delete"
+              aria-label="Delete ${name} from cart">Delete</button>
+          </div>
+        </div>
+        <strong class="cart-line-total">${money(item.price * quantity)}</strong>
+      </article>`;
+    }).join("") || "<p>Your cart is empty.</p>";
+    const subtotalCents = items.reduce(
+      (sum, item) => sum + Math.round(item.price * 100) * item.quantity, 0
+    );
+    subtotal.innerHTML = `Subtotal <strong>${money(subtotalCents / 100)}</strong>`;
+    subtotal.hidden = !items.length;
+    checkoutButton.hidden = !items.length;
+    checkoutButton.disabled = busy || !items.length;
+  }
 
-function calculateSubtotal() {
-  const boxes = [...document.querySelectorAll(".cart-checkbox")];
+  checkoutButton.onclick = () => {
+    if (!busy && items.length) go("checkout");
+  };
+  list.onclick = async event => {
+    const button = event.target.closest("button[data-action]");
+    if (!button || button.disabled || busy) return;
+    const id = Number(button.closest("[data-product]").dataset.product);
+    const item = items.find(row => Number(row.product_id) === id);
+    if (!item) return;
+    const action = button.dataset.action;
+    const quantity = action === "delete" ? 0
+      : Number(item.quantity) + (action === "increase" ? 1 : -1);
+    if (action !== "delete" && (quantity < 1 || (action === "increase" && quantity > item.stock))) return;
 
-  selectedCartIds = boxes
-    .filter((box) => box.checked)
-    .map((box) => Number(box.value));
-
-  const selectedProducts = cartProducts.filter((i) =>
-    selectedCartIds.includes(Number(i.product_id)),
-  );
-
-  const subtotal = selectedProducts.reduce(
-    (sum, i) => sum + i.price * i.quantity,
-    0,
-  );
-
-  const quantity = selectedProducts.reduce((sum, i) => sum + i.quantity, 0);
-
-  $("selectedCount").textContent = selectedProducts.length;
-
-  $("selectedQuantity").textContent = quantity;
-
-  $("cartSubtotal").textContent = money(subtotal);
-
-  const invalidStock = selectedProducts.some(
-    (i) => i.quantity > i.stock || i.quantity <= 0,
-  );
-
-  $("checkoutButton").disabled = selectedProducts.length === 0 || invalidStock;
-
-  $("selectAll").checked =
-    boxes.length > 0 && boxes.every((box) => box.checked);
-
-  $("selectAll").indeterminate =
-    selectedProducts.length > 0 && selectedProducts.length < boxes.length;
-}
-
-function toggleAllCart(checked) {
-  document.querySelectorAll(".cart-checkbox").forEach((box) => {
-    box.checked = checked;
-  });
-
-  calculateSubtotal();
-}
-async function updateCartQuantity(id, quantity) {
-  await act(async () => {
-    const item = cartProducts.find((i) => Number(i.product_id) === id);
-
-    const q = Number(quantity);
-
-    if (!item || !Number.isSafeInteger(q) || q < 1 || q > item.stock) {
-      await shoppingCart();
-
-      showPopup(
-        "Invalid Quantity!",
-        "Please enter a quantity within available stock.",
-        "error",
-      );
-
-      return;
+    busy = true;
+    checkoutButton.disabled = true;
+    const enabled = list.querySelectorAll("button:not(:disabled)");
+    enabled.forEach(control => { control.disabled = true; });
+    let updated = false;
+    try {
+      await api("/cart/" + id, "PUT", { quantity });
+      items = items.flatMap(row => row === item ? (quantity ? [{ ...row, quantity }] : []) : [row]);
+      updated = true;
+      items = await api("/cart");
+      if ($("cartItems") === list) msg(quantity ? "Cart quantity updated." : "Item removed.");
+    } catch (error) {
+      if ($("cartItems") === list) msg(error.message, true);
+    } finally {
+      busy = false;
+      if ($("cartItems") === list) {
+        if (updated) {
+          renderItems();
+          const row = list.querySelector(`[data-product="${id}"]`) || list.querySelector("[data-product]");
+          const next = row?.querySelector(`button[data-action="${action}"]:not(:disabled)`);
+          (next || row || view.querySelector(".cart-footer a"))?.focus();
+        } else {
+          enabled.forEach(control => { control.disabled = false; });
+          checkoutButton.disabled = !items.length;
+          button.focus();
+        }
+      }
     }
-
-    await api("/cart/" + id, "PUT", {
-      quantity: q,
-    });
-
-    await shoppingCart();
-  });
-}
-
-async function changeCartQuantity(id, amount) {
-  const item = cartProducts.find((i) => Number(i.product_id) === id);
-
-  if (!item) return;
-
-  await updateCartQuantity(id, Number(item.quantity) + amount);
-}
-
-async function removeCartItem(id) {
-  if (!confirm("Remove this product from your cart?")) {
-    return;
-  }
-
-  await act(async () => {
-    await api("/cart/" + id, "PUT", {
-      quantity: 0,
-    });
-
-    selectedCartIds = selectedCartIds.filter((productId) => productId !== id);
-
-    await shoppingCart();
-
-    showPopup(
-      "Product Removed!",
-      "The product has been removed from your cart.",
-    );
-  });
-}
-
-function proceedToCheckout() {
-  if (selectedCartIds.length === 0) {
-    showPopup(
-      "No Products Selected!",
-      "Please select at least one product.",
-      "error",
-    );
-
-    return;
-  }
-
-  go("checkout");
+  };
+  renderItems();
 }
 
 async function checkout() {
-  const [allItems, addresses] = await Promise.all([
-    api("/cart"),
-    api("/addresses"),
-  ]);
-
-  const items = allItems.filter((i) =>
-    selectedCartIds.includes(Number(i.product_id)),
-  );
-
-  if (selectedCartIds.length === 0 || items.length !== selectedCartIds.length) {
-    go("cart");
-    return;
+  const [items, addresses] = await Promise.all([api('/cart'), api('/addresses')]);
+  if (location.hash !== '#checkout') return;
+  view.innerHTML = '<p><a href="#cart">← Back to cart</a></p><h1>Checkout</h1>' +
+    `<div class="split"><section class="panel"><h2>1. Shipping address</h2><label>Saved delivery address<select id="address">${addresses.map(a => `<option value="${esc(a.address_id)}">${esc(a.recipient_name + ' — ' + a.address_line + ', ' + a.city)}</option>`).join('')}</select></label>${addresses.length ? '' : '<p>No saved delivery address.</p>'}<h2>2. Payment method</h2><p>Simulated payment — no real charge or card details.</p><label><input style="width:auto" type="checkbox" id="confirm" disabled> Confirm simulated payment</label></section><section class="panel"><h2>Your order</h2><div id="checkoutItems"></div><label>Promotion code<input id="code" maxlength="30"></label><div class="actions"><button id="applyPromo" class="secondary">Apply</button><button id="removePromo" class="secondary">Remove</button></div><div id="quote"></div><button id="placeOrder" disabled>Place order</button></section></div>`;
+  const code = $('code'), address = $('address'), confirm = $('confirm'),
+    placeButton = $('placeOrder'), applyButton = $('applyPromo'), removeButton = $('removePromo'),
+    quoteBox = $('quote'), itemBox = $('checkoutItems');
+  let quote = null, busy = false, revision = 0;
+  const current = () => $('placeOrder') === placeButton;
+  const normalized = () => code.value.trim().toUpperCase();
+  function renderSummary(rows) {
+    itemBox.innerHTML = rows.map(item => line(esc(item.product_name) + ' × ' + item.quantity, money(item.price * item.quantity))).join('') || '<p>Your cart is empty.</p>';
   }
-
-  if (items.some((i) => i.quantity > i.stock || i.quantity <= 0)) {
-    go("cart");
-
-    showPopup(
-      "Insufficient Stock!",
-      "Please adjust your cart quantities.",
-      "error",
-    );
-
-    return;
+  function sync() {
+    confirm.disabled = busy || !quote || !address.value;
+    placeButton.disabled = confirm.disabled || !confirm.checked;
+    code.disabled = address.disabled = applyButton.disabled = removeButton.disabled = busy;
   }
-  view.innerHTML =
-    heading("Checkout", "Cart / Shipping & payment / Confirmation") +
-    `<div class="split"><section class="panel"><h2>1. Shipping address</h2><label>Saved delivery address<select id="address">${addresses.map((a) => `<option value="${a.address_id}">${esc(a.recipient_name + " — " + a.address_line + ", " + a.city)}</option>`).join("")}</select></label><h2>2. Payment method</h2><p>Simulated payment — no real charge or card details.</p><label><input style="width:auto" type="checkbox" id="confirm"> Confirm simulated payment</label></section><section class="panel"><h2>Your order</h2>${items.map((i) => line(esc(i.product_name) + " × " + i.quantity, money(i.price * i.quantity))).join("") || "<p>Your cart is empty.</p>"}<label>Promotion code<input id="code"></label><button class="secondary" onclick="applyCode()">Apply</button><div id="quote">${line("Subtotal", money(items.reduce((s, i) => s + i.price * i.quantity, 0)))}</div><button onclick="place()">Place order</button></section></div>`;
-}
-async function applyCode() {
-    await act(async () => {
-        const q = await api("/quote", "POST", {
-            code: $("code").value,
-            selected_items: selectedCartIds
-        });
-
-        $("quote").innerHTML =
-            line("Subtotal", money(q.subtotal)) +
-            line("Discount", money(q.discount)) +
-            line("Total", money(q.total));
-
-        msg("Order total calculated");
-    });
-}
-async function place() {
-    await act(async () => {
-        const r = await api("/orders", "POST", {
-            code: $("code").value,
-            address_id: Number($("address").value),
-            confirm: $("confirm").checked,
-            selected_items: selectedCartIds
-        });
-
-        selectedCartIds = [];
-
-        location.hash = "history";
-
-        await orders(false);
-
-        showPopup(
-            "Order Successful!",
-            r.message
-        );
-    });
+  function invalidate() {
+    revision++;
+    quote = null;
+    confirm.checked = false;
+    quoteBox.textContent = 'Apply or remove the promotion to refresh your total.';
+    sync();
+  }
+  async function refresh() {
+    invalidate();
+    const version = revision, requested = normalized();
+    busy = true; sync();
+    try {
+      const q = await api('/quote', 'POST', { code: requested });
+      if (!current() || version !== revision) return;
+      quote = q;
+      renderSummary(q.items);
+      quoteBox.innerHTML = line('Subtotal', money(q.subtotal)) + line('Discount', money(q.discount)) + line('Total', money(q.total));
+      msg('Review your total and confirm simulated payment.');
+    } catch (e) {
+      if (current()) msg(e.message, true);
+    } finally {
+      busy = false; if (current()) sync();
+    }
+  }
+  code.oninput = invalidate;
+  address.onchange = () => { confirm.checked = false; sync(); };
+  confirm.onchange = sync;
+  applyButton.onclick = refresh;
+  removeButton.onclick = () => { code.value = ''; return refresh(); };
+  placeButton.onclick = async () => {
+    if (busy || !quote || !confirm.checked || !address.value) return;
+    busy = true; sync();
+    try {
+      const r = await api('/orders', 'POST', {
+        code: normalized(), address_id: Number(address.value), confirm: true,
+        expected_total_cents: Math.round(quote.total * 100),
+        expected_quote: quote.signature
+      });
+      go('history');
+      showPopup('Order Successful!', r.message);
+    } catch (e) {
+      if (!current()) return;
+      if (e.status === 409) {
+        await refresh();
+        if (current()) msg('Order details changed. Review the updated total and confirm again.', true);
+      } else {
+        invalidate();
+        msg(e.message, true);
+      }
+    } finally {
+      busy = false; if (current()) sync();
+    }
+  };
+  renderSummary(items);
+  if (items.length) await refresh();
+  else sync();
 }
 async function orders(admin) {
   const data = await api("/orders");
@@ -716,25 +494,33 @@ async function detail(id) {
       steps = ["Pending", "Processing", "Shipped", "Delivered"],
       next = steps[steps.indexOf(o.status) + 1];
     $("detail").innerHTML =
-      `<h2>Order #FRM-${o.order_id}</h2><p>${esc(o.date)} · ${esc(o.status)}</p><div class="timeline">${steps.map((s, i) => `<span class="${i <= steps.indexOf(o.status) ? "done" : ""}">${s}</span>`).join("")}</div><h3>Items in this order</h3>${o.items.map((i) => line(esc(i.product_name) + " × " + i.quantity, money(i.unit_price * i.quantity))).join("")}<h3>Shipping address</h3><p>${esc(o.shipping_address_snapshot)}</p>${line("Discount", money(o.discount_amount))}${line("Total", money(o.total_amount))}<div class="actions">${user.role === "admin" && steps.includes(o.status) && next ? `<button onclick="updateOrder(${id},'${next}')">Mark ${next}</button>` : ""}${["Pending", "Processing"].includes(o.status) ? `<button class="danger" onclick="cancelOrder(${id})">Cancel order</button>` : ""}</div>`;
+      `<h2>Order #FRM-${o.order_id}</h2><p>${esc(o.date)} · ${esc(o.status)}</p>${o.status === "Cancelled" ? '<p class="tag">Cancelled — stock restored</p>' : `<div class="timeline">${steps.map((s, i) => `<span class="${i <= steps.indexOf(o.status) ? "done" : ""}">${s}</span>`).join("")}</div>`}<h3>Items in this order</h3>${o.items.map((i) => line(esc(i.product_name) + " × " + i.quantity, money(i.unit_price * i.quantity))).join("")}<h3>Shipping address</h3><p>${esc(o.shipping_address_snapshot)}</p>${o.promotion_code_snapshot ? line("Promotion", esc(o.promotion_code_snapshot) + " (" + Number(o.promotion_percentage_snapshot) + "%)") : ""}${line("Discount", money(o.discount_amount ?? 0))}${line("Total", money(o.total_amount))}<div class="actions">${user.role === "admin" && steps.includes(o.status) && next ? `<button onclick="updateOrder(${id},'${next}')">Mark ${next}</button>` : ""}${["Pending", "Processing"].includes(o.status) ? `<button class="danger" onclick="cancelOrder(${id})">Cancel order</button>` : ""}</div>`;
   });
 }
 async function updateOrder(id, status) {
-  await act(async () => {
-    const r = await api("/orders/" + id, "PUT", { status });
-    await orders(true);
-    await detail(id);
-    showPopup("Order Updated!", r.message);
-  });
+    await act(async () => {
+        const r = await api(
+            '/orders/' + id,
+            'PUT',
+            { status }
+        );
+        await orders(true);
+        await detail(id);
+        showPopup("Order Updated!", r.message);
+    });
 }
 async function cancelOrder(id) {
-  if (!confirm("Cancel this order and restore stock?")) return;
-  await act(async () => {
-    const r = await api("/orders/" + id, "DELETE");
-    await orders(user.role === "admin");
-    await detail(id);
-    showPopup("Order Cancelled!", r.message);
-  });
+    if (!confirm('Cancel this order and restore stock?'))
+        return;
+    await act(async () => {
+        const r = await api(
+            '/orders/' + id,
+            'DELETE'
+        );
+        await orders(user.role === 'admin');
+        await detail(id);
+        showPopup("Order Cancelled!", r.message);
+    });
 }
 async function promotions() {
   promos = await api("/promotions");
@@ -765,17 +551,24 @@ function editPromo(id) {
         Object.fromEntries(new FormData(e.target)),
       );
       await promotions();
-      showPopup(p ? "Promotion Updated!" : "Promotion Created!", r.message);
+      showPopup(
+    p ? "Promotion Updated!" : "Promotion Created!",
+    r.message
+);
     });
   };
 }
 async function deletePromo(id) {
-  if (!confirm("Delete or deactivate this promotion?")) return;
-  await act(async () => {
-    const r = await api("/promotions/" + id, "DELETE");
-    await promotions();
-    showPopup("Promotion Removed!", r.message);
-  });
+    if (!confirm('Delete or deactivate this promotion?'))
+        return;
+    await act(async () => {
+        const r = await api(
+            '/promotions/' + id,
+            'DELETE'
+        );
+        await promotions();
+        showPopup("Promotion Removed!", r.message);
+    });
 }
 async function analytics() {
   const today = new Date().toISOString().slice(0, 10);
@@ -811,11 +604,11 @@ window.addEventListener("hashchange", render);
 render();
 
 function showPopup(title, message, type = "success") {
-  const overlay = document.createElement("div");
+    const overlay = document.createElement("div");
 
-  overlay.className = "popup-overlay";
+    overlay.className = "popup-overlay";
 
-  overlay.innerHTML = `
+    overlay.innerHTML = `
         <div class="popup-box">
             <div class="popup-icon ${type}">
                 ${type === "success" ? "✓" : "✕"}
@@ -828,12 +621,12 @@ function showPopup(title, message, type = "success") {
         </div>
     `;
 
-  overlay.querySelector(".popup-title").textContent = title;
-  overlay.querySelector(".popup-message").textContent = message;
+    overlay.querySelector(".popup-title").textContent = title;
+    overlay.querySelector(".popup-message").textContent = message;
 
-  overlay.querySelector(".popup-button").onclick = function () {
-    overlay.remove();
-  };
+    overlay.querySelector(".popup-button").onclick = function () {
+        overlay.remove();
+    };
 
-  document.body.appendChild(overlay);
+    document.body.appendChild(overlay);
 }
