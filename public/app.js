@@ -95,7 +95,7 @@ async function render() {
         : {
             shop,
             offers,
-            cart: shoppingCart,
+            cart,
             checkout,
             history: () => orders(false),
             profile: customerProfile,
