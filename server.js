@@ -56,7 +56,12 @@ async function next(n, t) {
 const today = () =>
     new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10),
   uid = (r) => r.session.user.id;
-const valid = (p) => p.is_active && p.expiry_date >= today();
+function promotionStatus(p, date = today()) {
+  if (!p.is_active) return "Inactive";
+  if (p.expiry_date < date) return "Expired";
+  if (p.start_date && p.start_date > date) return "Scheduled";
+  return "Active";
+}
 const isCalendarDate = (value) =>
   typeof value === "string" &&
   /^\d{4}-\d{2}-\d{2}$/.test(value) &&
@@ -496,8 +501,11 @@ route("delete", "/addresses/:id", "customer", async (r) => {
 
 route("get", "/promotions", "any", async (r) =>
   (await list(col("promotion")))
-    .filter((p) => r.session.user.role === "admin" || valid(p))
-    .map((p) => ({ ...p, valid: valid(p) })),
+    .map((p) => {
+      const status = promotionStatus(p);
+      return { ...p, status, valid: status === "Active" };
+    })
+    .filter((p) => r.session.user.role === "admin" || p.valid),
 );
 function promoInput(b) {
   const promotion_code = typeof b?.promotion_code === "string"
@@ -520,7 +528,33 @@ function promoInput(b) {
     fail("Enter a discount from 0.01% to 100% with at most two decimal places");
   if (!isCalendarDate(expiry_date) || expiry_date < today())
     fail("Enter a valid expiry date of today or later");
-  return { promotion_code, percentage, expiry_date };
+  const start_date = b.start_date === "" || b.start_date == null ? null : b.start_date;
+  if (start_date !== null && (!isCalendarDate(start_date) || start_date > expiry_date))
+    fail("Enter a valid start date on or before the expiry date");
+
+  const rawMinimum = b.minimum_spend;
+  const minimum = typeof rawMinimum === "string" &&
+    /^\d+(?:\.\d{1,2})?$/.test(rawMinimum.trim())
+    ? Number(rawMinimum)
+    : rawMinimum;
+  const minimum_spend_cents = minimum === "" || minimum == null
+    ? 0
+    : typeof minimum === "number" ? Math.round(minimum * 100) : NaN;
+  if (!Number.isSafeInteger(minimum_spend_cents) || minimum_spend_cents < 0 ||
+      (typeof minimum === "number" && minimum_spend_cents / 100 !== minimum))
+    fail("Enter a minimum spend of RM 0 or more with at most two decimal places");
+
+  const rawLimit = b.per_customer_limit;
+  const per_customer_limit = rawLimit === "" || rawLimit == null
+    ? null
+    : typeof rawLimit === "string" && /^\d+$/.test(rawLimit.trim())
+      ? Number(rawLimit)
+      : rawLimit;
+  if (per_customer_limit !== null &&
+      (!Number.isSafeInteger(per_customer_limit) || per_customer_limit < 1))
+    fail("Enter a whole-number redemption limit of at least 1");
+
+  return { promotion_code, percentage, expiry_date, start_date, minimum_spend_cents, per_customer_limit };
 }
 async function savePromo(r, edit) {
   return db.runTransaction(async (t) => {
@@ -578,6 +612,10 @@ async function quote(r, t = db) {
   if (!items.length) fail("Cart is empty");
   if (items.some((i) => i.quantity > i.stock || i.quantity <= 0))
     fail("Insufficient stock");
+  const cents = items.reduce(
+    (sum, item) => sum + Math.round(item.price * 100) * item.quantity,
+    0,
+  );
   let promo = null;
   const code = String(r.body.code || "")
     .trim()
@@ -587,13 +625,27 @@ async function quote(r, t = db) {
       col("promotion").where("promotion_code", "==", code),
       t,
     );
-    if (!promo || !valid(promo)) fail("Invalid or expired promotion");
+    if (!promo) fail("Promotion code not found");
+    const status = promotionStatus(promo);
+    if (status === "Scheduled") fail("This promotion starts on " + promo.start_date);
+    if (status === "Expired") fail("This promotion has expired");
+    if (status === "Inactive") fail("This promotion is inactive");
+
+    const minimum = promo.minimum_spend_cents ?? 0;
+    if (cents < minimum)
+      fail("This promotion requires a cart subtotal of RM " + (minimum / 100).toFixed(2));
+    if (promo.per_customer_limit != null) {
+      const orders = await list(
+        col("orders").where("customer_id", "==", uid(r))
+          .where("promotion_id", "==", promo.promotion_id),
+        t,
+      );
+      const redeemed = orders.filter((order) => order.status !== "Cancelled").length;
+      if (redeemed >= promo.per_customer_limit)
+        fail("You have reached the redemption limit for this promotion");
+    }
   }
-  const cents = items.reduce(
-      (s, i) => s + Math.round(i.price * 100) * i.quantity,
-      0,
-    ),
-    discount = Math.round((cents * (promo?.percentage || 0)) / 100);
+  const discount = Math.round((cents * (promo?.percentage || 0)) / 100);
   const signature = createHash('sha256').update(JSON.stringify({
     items: items.map(i => [i.product_id, i.quantity, Math.round(i.price * 100)]).sort((a,b) => Number(a[0]) - Number(b[0])),
     promo: promo ? [promo.promotion_id, promo.promotion_code, promo.percentage] : null,

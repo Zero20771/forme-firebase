@@ -770,6 +770,12 @@ button:disabled {
     padding: 0;
 }
 
+.cart-quantity .cart-delete {
+    width: auto;
+    padding-inline: 12px;
+    white-space: nowrap;
+}
+
 .cart-quantity input {
     width: 65px;
     height: 35px;

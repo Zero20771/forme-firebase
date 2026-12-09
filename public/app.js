@@ -451,7 +451,7 @@ async function offers() {
       "A little more, for less.",
       "Offers across your favourite everyday essentials",
     ) +
-    `<div class="hero"><small>WELCOME TO FORME</small><h2>More considered. Less spent.</h2><a href="#shop">Shop the collection</a></div><h2>Available offers</h2><div class="grid">${p.map((x) => `<article class="panel"><h2>${x.percentage}% off</h2><p class="tag">${esc(x.promotion_code)}</p><p>Valid until ${esc(x.expiry_date)}</p><button onclick="copyCode(${x.promotion_id})">Copy code</button></article>`).join("")}</div>`;
+    `<div class="hero"><small>WELCOME TO FORME</small><h2>More considered. Less spent.</h2><a href="#shop">Shop the collection</a></div><h2>Available offers</h2><div class="grid">${p.map((x) => `<article class="panel"><h2>${x.percentage}% off</h2><p class="tag">${esc(x.promotion_code)}</p><p>Valid until ${esc(x.expiry_date)}</p>${x.minimum_spend_cents > 0 ? `<p>Minimum spend ${money(x.minimum_spend_cents / 100)}</p>` : ""}${x.per_customer_limit != null ? `<p>Redemption limit per customer: ${esc(x.per_customer_limit)}</p>` : ""}<button onclick="copyCode(${x.promotion_id})">Copy code</button></article>`).join("")}</div>`;
   promos = p;
 }
 async function copyCode(id) {
@@ -648,8 +648,10 @@ async function checkout() {
   if (items.length) await refresh();
   else sync();
 }
-async function orders(admin) {
+async function orders(admin, orderId) {
+  const page = location.hash;
   const data = await api("/orders");
+  if (location.hash !== page) return;
   view.innerHTML =
     heading(
       admin ? "Order management" : "My orders",
@@ -658,13 +660,24 @@ async function orders(admin) {
         : "Track deliveries and manage your orders.",
     ) +
     `<div class="split"><section class="panel"><h2>Order history</h2>${data.map((o) => `<div class="line"><div><strong>#FRM-${o.order_id}</strong><br>${esc(o.date)}<br>${money(o.total_amount)} <span class="tag">${esc(o.status)}</span></div><button class="secondary" onclick="detail(${o.order_id})">View</button></div>`).join("") || "No orders yet."}</section><section class="panel" id="detail">Select an order to view details.</section></div>`;
-  if (data.length) await detail(data[0].order_id);
+  if (data.length) await detail(orderId ?? data[0].order_id);
 }
+let orderDetailRequest = 0;
 async function detail(id) {
-  await act(async () => {
+  const panel = $("detail");
+  if (!panel) return;
+  const page = location.hash;
+  const request = ++orderDetailRequest;
+  const current = () => request === orderDetailRequest &&
+    $("detail") === panel && location.hash === page;
+  panel.textContent = "Loading order…";
+  panel.setAttribute("aria-busy", "true");
+  msg("");
+  try {
     const o = await api("/orders/" + id),
       steps = ["Pending", "Processing", "Shipped", "Delivered"],
       next = steps[steps.indexOf(o.status) + 1];
+    if (!current()) return;
     let recommendationSection = "";
     if (user.role === "customer" && o.status !== "Cancelled") {
       const purchasedIds = new Set(o.items.map((item) => Number(item.product_id)));
@@ -674,9 +687,17 @@ async function detail(id) {
       );
       recommendationSection = `<section class="recommendation-section"><h3>You may also like</h3><p class="muted">A few other essentials from the FORME collection.</p>${recommendations.length ? `<div class="recommendation-grid">${recommendations.map((product) => `<article class="recommendation-card">${picture(product)}<h4>${esc(product.product_name)}</h4><strong>${money(product.price)}</strong><button class="secondary" onclick="go('product/${Number(product.product_id)}')">View product</button></article>`).join("")}</div>` : '<p class="muted">There are no other available products to recommend right now.</p>'}</section>`;
     }
-    $("detail").innerHTML =
+    if (!current()) return;
+    panel.innerHTML =
       `<h2>Order #FRM-${o.order_id}</h2><p>${esc(o.date)} · ${esc(o.status)}</p>${o.status === "Cancelled" ? '<p class="tag">Cancelled — stock restored</p>' : `<div class="timeline">${steps.map((s, i) => `<span class="${i <= steps.indexOf(o.status) ? "done" : ""}">${s}</span>`).join("")}</div>`}<h3>Items in this order</h3>${o.items.map((i) => line(esc(i.product_name) + " × " + i.quantity, money(i.unit_price * i.quantity))).join("")}<h3>Shipping address</h3><p>${esc(o.shipping_address_snapshot)}</p>${o.promotion_code_snapshot ? line("Promotion", esc(o.promotion_code_snapshot) + " (" + Number(o.promotion_percentage_snapshot) + "%)") : ""}${line("Discount", money(o.discount_amount ?? 0))}${line("Total", money(o.total_amount))}<div class="actions">${user.role === "admin" && steps.includes(o.status) && next ? `<button onclick="updateOrder(${id},'${next}')">Mark ${next}</button>` : ""}${["Pending", "Processing"].includes(o.status) ? `<button class="danger" onclick="cancelOrder(${id})">Cancel order</button>` : ""}</div>${recommendationSection}`;
-  });
+  } catch (error) {
+    if (current()) {
+      panel.textContent = "Unable to load this order. Select it to try again.";
+      msg(error.message, true);
+    }
+  } finally {
+    if (current()) panel.removeAttribute("aria-busy");
+  }
 }
 async function updateOrder(id, status) {
     await act(async () => {
@@ -685,8 +706,7 @@ async function updateOrder(id, status) {
             'PUT',
             { status }
         );
-        await orders(true);
-        await detail(id);
+        await orders(true, id);
         showPopup("Order Updated!", r.message);
     });
 }
@@ -698,8 +718,7 @@ async function cancelOrder(id) {
             '/orders/' + id,
             'DELETE'
         );
-        await orders(user.role === 'admin');
-        await detail(id);
+        await orders(user.role === 'admin', id);
         showPopup("Order Cancelled!", r.message);
     });
 }
@@ -708,12 +727,15 @@ async function promotions() {
   view.innerHTML =
     heading("Promotions", "Create offers and manage discount codes.") +
     `<div class="grid"><div class="metric">Active promotions<strong>${promos.filter((p) => p.valid).length}</strong></div><div class="metric">Total promotions<strong>${promos.length}</strong></div></div><section class="panel"><button onclick="editPromo()">+ New promotion</button>${table(
-      ["Code", "Discount", "Ends", "Status", "Actions"],
+      ["Code", "Discount", "Starts", "Ends", "Minimum spend", "Customer limit", "Status", "Actions"],
       promos.map((p) => [
         esc(p.promotion_code),
         p.percentage + "%",
+        esc(p.start_date || "Immediately"),
         esc(p.expiry_date),
-        p.valid ? "Active" : p.is_active ? "Expired" : "Inactive",
+        p.minimum_spend_cents > 0 ? money(p.minimum_spend_cents / 100) : "None",
+        esc(p.per_customer_limit ?? "Unlimited"),
+        esc(p.status),
         `<div class="actions"><button class="secondary" onclick="editPromo(${p.promotion_id})">Edit</button><button class="danger" onclick="deletePromo(${p.promotion_id})">Delete</button></div>`,
       ]),
     )}</section><section class="panel" id="promoform"></section>`;
@@ -722,7 +744,7 @@ async function promotions() {
 function editPromo(id) {
   const p = promos.find((x) => x.promotion_id === id);
   $("promoform").innerHTML =
-    `<h2>${p ? "Edit promotion" : "Create promotion"}</h2><form id="pf"><div class="grid"><label>Discount code<input name="promotion_code" required maxlength="30" value="${esc(p?.promotion_code)}"></label><label>Percentage<input name="percentage" type="number" required min="0.01" max="100" step="0.01" value="${p?.percentage ?? ""}"></label><label>Expiry date<input name="expiry_date" type="date" required value="${esc(p?.expiry_date)}"></label></div><button>Save promotion</button> <button type="button" class="secondary" onclick="editPromo()">Reset</button></form>`;
+    `<h2>${p ? "Edit promotion" : "Create promotion"}</h2><form id="pf"><div class="grid"><label>Discount code<input name="promotion_code" required maxlength="30" value="${esc(p?.promotion_code)}"></label><label>Percentage<input name="percentage" type="number" required min="0.01" max="100" step="0.01" value="${p?.percentage ?? ""}"></label><label>Start date (optional)<input name="start_date" type="date" value="${esc(p?.start_date)}"></label><label>Expiry date<input name="expiry_date" type="date" required value="${esc(p?.expiry_date)}"></label><label>Minimum spend in RM (optional)<input name="minimum_spend" type="number" min="0" step="0.01" value="${p?.minimum_spend_cents > 0 ? (p.minimum_spend_cents / 100).toFixed(2) : ""}"></label><label>Redemptions per customer (optional)<input name="per_customer_limit" type="number" min="1" step="1" value="${esc(p?.per_customer_limit)}"></label></div><button>Save promotion</button> <button type="button" class="secondary" onclick="editPromo()">Reset</button></form>`;
   $("pf").onsubmit = (e) => {
     e.preventDefault();
     act(async () => {
