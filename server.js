@@ -8,9 +8,6 @@ const express = require("express"),
 admin.initializeApp({
   credential: admin.credential.applicationDefault(),
   projectId: process.env.FIREBASE_PROJECT_ID,
-  ...(process.env.FIREBASE_STORAGE_BUCKET
-    ? { storageBucket: process.env.FIREBASE_STORAGE_BUCKET }
-    : {}),
 });
 const db = admin.firestore(),
   app = express();
@@ -90,6 +87,7 @@ route("post", "/login", null, async (r) => {
   return (r.session.user = {
     id: decoded.uid,
     name: u.first_name,
+    username: u.username || u.first_name,
     role: u.role,
   });
 });
@@ -280,7 +278,6 @@ route("get", "/customer/profile", "customer", async (r) => {
     phone: customer.phone || "",
     gender: customer.gender || "",
     date_of_birth: customer.date_of_birth || "",
-    avatar_url: customer.avatar_url || "",
   };
 });
 
@@ -331,41 +328,8 @@ route("put", "/customer/profile", "customer", async (r) => {
   });
   await ref("customer", customerId).update(profile);
   r.session.user.name = first_name;
+  r.session.user.username = username;
   return { message: "Customer profile updated successfully", profile };
-});
-
-// Customer avatar upload uses Firebase Storage. Only image files up to 2 MB are accepted.
-route("post", "/customer/avatar", "customer", async (r) => {
-  if (!process.env.FIREBASE_STORAGE_BUCKET)
-    fail("Avatar upload is not configured yet. Set FIREBASE_STORAGE_BUCKET in .env and enable Firebase Storage.", 503);
-  const dataUrl = String(r.body.image || "");
-  const match = dataUrl.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
-  if (!match) fail("Please select a JPG, PNG or WebP image");
-  const mimeType = match[1];
-  const buffer = Buffer.from(match[2], "base64");
-  if (!buffer.length || buffer.length > 2 * 1024 * 1024)
-    fail("Avatar image must be 2 MB or smaller");
-
-  const customerId = uid(r);
-  const customer = await read("customer", customerId);
-  if (!customer) fail("Customer profile not found", 404);
-  const extension = mimeType === "image/jpeg" ? "jpg" : mimeType.split("/")[1];
-  const objectPath = `customer-avatars/${customerId}.${extension}`;
-  const bucket = admin.storage().bucket();
-  const file = bucket.file(objectPath);
-  const downloadToken = crypto.randomUUID();
-  await file.save(buffer, {
-    resumable: false,
-    metadata: {
-      contentType: mimeType,
-      metadata: { firebaseStorageDownloadTokens: downloadToken },
-    },
-  });
-  const avatar_url = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(objectPath)}?alt=media&token=${downloadToken}`;
-  await ref("customer", customerId).update({ avatar_url, avatar_path: objectPath });
-  if (customer.avatar_path && customer.avatar_path !== objectPath)
-    await bucket.file(customer.avatar_path).delete().catch(() => {});
-  return { message: "Profile photo updated successfully", avatar_url };
 });
 
 route("delete", "/customer/account", "customer", async (r) => {
@@ -383,9 +347,6 @@ route("delete", "/customer/account", "customer", async (r) => {
 
   // Remove the Firebase Authentication account first. Historical orders and
   // order items are deliberately retained for the store's transaction records.
-  const customer = await read("customer", customerId);
-  if (customer?.avatar_path && process.env.FIREBASE_STORAGE_BUCKET)
-    await admin.storage().bucket().file(customer.avatar_path).delete().catch(() => {});
   await admin.auth().deleteUser(customerId);
 
   const batch = db.batch();
@@ -495,6 +456,44 @@ route("post", "/addresses", "customer", async (r) => {
     address: { address_id: addressId, customer_id: customerId, ...address },
   };
 });
+route("put", "/addresses/:id", "customer", async (r) => {
+  const id = Number(r.params.id), customerId = uid(r);
+  const doc = await read("address", id);
+  if (!doc || doc.customer_id !== customerId) fail("Address not found", 404);
+  const address = {
+    recipient_name: String(r.body.recipient_name || "").trim(),
+    recipient_phone: String(r.body.recipient_phone || "").trim(),
+    address_line: String(r.body.address_line || "").trim(),
+    city: String(r.body.city || "").trim(), state: String(r.body.state || "").trim(),
+    postcode: String(r.body.postcode || "").trim(), country: String(r.body.country || "").trim(),
+  };
+  const limits = {recipient_name:100,recipient_phone:30,address_line:250,city:80,state:80,postcode:20,country:80};
+  for (const [field,value] of Object.entries(address)) if (!value || value.length > limits[field]) fail(`${field.replaceAll("_"," ")} is required and must be ${limits[field]} characters or fewer`);
+  await ref("address", id).update(address);
+  return {message:"Delivery address updated successfully"};
+});
+route("put", "/addresses/:id/default", "customer", async (r) => {
+  const id = Number(r.params.id), customerId = uid(r);
+  const doc = await read("address", id);
+  if (!doc || doc.customer_id !== customerId) fail("Address not found", 404);
+  const all = await list(col("address").where("customer_id", "==", customerId));
+  const batch = db.batch();
+  all.forEach(a => batch.update(ref("address", a.address_id), {is_default: Number(a.address_id) === id}));
+  await batch.commit();
+  return {message:"Your default delivery address has been set successfully."};
+});
+route("delete", "/addresses/:id", "customer", async (r) => {
+  const id = Number(r.params.id), customerId = uid(r);
+  const doc = await read("address", id);
+  if (!doc || doc.customer_id !== customerId) fail("Address not found", 404);
+  await ref("address", id).delete();
+  if (doc.is_default) {
+    const remaining = await list(col("address").where("customer_id", "==", customerId));
+    if (remaining.length) await ref("address", remaining[0].address_id).update({is_default:true});
+  }
+  return {message:"Delivery address deleted successfully"};
+});
+
 route("get", "/promotions", "any", async (r) =>
   (await list(col("promotion")))
     .filter((p) => r.session.user.role === "admin" || valid(p))

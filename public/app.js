@@ -61,11 +61,11 @@ async function render() {
   await act(async () => {
     user = await api("/me");
     $("account").innerHTML = user
-      ? `${esc(user.name)} <button class="secondary" onclick="logout()">Sign out</button>`
+      ? `<span>${esc(user.username || user.name)}</span> <button class="secondary" onclick="logout()">Sign out</button>`
       : "";
     $("nav").innerHTML =
       user && user.role === "customer"
-        ? '<a href="#home">Home</a><a href="#shop">Shop</a><a href="#offers">Offers</a><a href="#history">My orders</a><a href="#cart">Shopping Cart</a><div class="nav-dropdown"><a href="#profile" class="nav-account">My Account</a><div class="nav-submenu"><a href="#profile">My Profile</a></div></div>'
+        ? '<a href="#home">Home</a><a href="#shop">Shop</a><a href="#offers">Offers</a><a href="#history">My orders</a><a href="#cart">Shopping Cart</a><div class="nav-dropdown"><a href="#profile" class="nav-account">My Account</a><div class="nav-submenu"><a href="#profile">My Profile</a><a href="#address">Address</a></div></div>'
         : !user ? '<a href="#home">Home</a><a href="#login">Login</a>' : "";
     $("side").hidden = user?.role !== "admin";
     $("side").innerHTML =
@@ -99,6 +99,7 @@ async function render() {
             checkout,
             history: () => orders(false),
             profile: customerProfile,
+            address: customerAddresses,
           };
     if (user.role === "customer" && /^product\/\d+$/.test(page)) {
       await productDetails(Number(page.split("/")[1]));
@@ -184,26 +185,15 @@ function showRegister() {
 
 async function customerProfile() {
   const profile = await api("/customer/profile");
-  const avatar = profile.avatar_url
-    ? `<img src="${esc(profile.avatar_url)}" alt="Profile photo" class="avatar-preview" id="avatarPreview">`
-    : `<div class="avatar-placeholder" id="avatarPreview">${esc((profile.first_name || "C").charAt(0).toUpperCase())}</div>`;
   view.innerHTML =
     heading("My Account", "Manage your personal information and account details") +
     `<div class="account-layout">
       <aside class="account-menu panel">
         <h3>My Account</h3>
         <a class="active" href="#profile">My Profile</a>
+        <a href="#address">Address</a>
       </aside>
       <section class="account-content">
-        <div class="panel avatar-panel">
-          <div class="avatar-wrap">${avatar}</div>
-          <div class="avatar-details">
-            <h2>Profile Photo</h2>
-            <p class="muted">Upload a JPG, PNG or WebP image (maximum 2 MB).</p>
-            <label class="file-label">Choose Photo<input id="avatarFile" type="file" accept="image/jpeg,image/png,image/webp"></label>
-            <button type="button" class="secondary" id="uploadAvatar">Upload Photo</button>
-          </div>
-        </div>
         <form class="panel profile-form account-profile-form" id="profileForm">
           <h2>Personal Information</h2>
           <div class="profile-fields">
@@ -223,24 +213,6 @@ async function customerProfile() {
       </section>
     </div>`;
 
-  $("uploadAvatar").onclick = () => act(async () => {
-    const file = $("avatarFile").files[0];
-    if (!file) throw Error("Please choose a profile photo first");
-    if (file.size > 2 * 1024 * 1024) throw Error("Avatar image must be 2 MB or smaller");
-    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type))
-      throw Error("Please select a JPG, PNG or WebP image");
-    const image = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(Error("Could not read the selected image"));
-      reader.readAsDataURL(file);
-    });
-    const result = await api("/customer/avatar", "POST", { image });
-    $("avatarPreview").outerHTML = `<img src="${esc(result.avatar_url)}" alt="Profile photo" class="avatar-preview" id="avatarPreview">`;
-    $("avatarFile").value = "";
-    showPopup("Photo Updated!", result.message);
-  });
-
   $("profileForm").onsubmit = (e) => {
     e.preventDefault();
     act(async () => {
@@ -248,11 +220,30 @@ async function customerProfile() {
       delete data.email;
       const result = await api("/customer/profile", "PUT", data);
       user.name = data.first_name;
-      $("account").innerHTML = `${esc(user.name)} <button class="secondary" onclick="logout()">Sign out</button>`;
+      user.username = data.username;
+      $("account").innerHTML = `<span>${esc(user.username || user.name)}</span> <button class="secondary" onclick="logout()">Sign out</button>`;
       showPopup("Profile Updated!", result.message);
     });
   };
 }
+
+async function customerAddresses() {
+  const addresses = await api("/addresses");
+  view.innerHTML = heading("My Account", "Manage your saved delivery addresses") +
+    `<div class="account-layout"><aside class="account-menu panel"><h3>My Account</h3><a href="#profile">My Profile</a><a class="active" href="#address">Address</a></aside>
+    <section class="account-content"><div class="panel"><h2>Saved Addresses</h2><p class="muted">Add multiple delivery addresses and choose one as your default address.</p>
+    <div class="address-list">${addresses.length ? addresses.map(a => `<article class="saved-address"><div><strong>${esc(a.recipient_name)}</strong> · ${esc(a.recipient_phone)} ${a.is_default ? '<span class="tag">Default</span>' : ''}<p>${esc(a.address_line)}, ${esc(a.city)}, ${esc(a.state)} ${esc(a.postcode)}, ${esc(a.country)}</p></div><div class="address-actions"><div class="address-default-action">${a.is_default ? '<span class="default-current">Default address</span>' : `<button class="secondary" onclick="setDefaultAddress(${Number(a.address_id)})">Set as default</button>`}</div><div class="address-manage-actions"><button class="secondary" onclick="editAddress(${Number(a.address_id)})">Edit</button><button class="danger" onclick="deleteAddress(${Number(a.address_id)})">Delete</button></div></div></article>`).join('') : '<p>No saved addresses yet.</p>'}</div></div>
+    <form class="panel address-edit-form" id="savedAddressForm"><h2 id="addressFormTitle">Add a New Address</h2><input type="hidden" name="address_id"><div class="profile-fields">
+    <label>Recipient name<input name="recipient_name" maxlength="100" required></label><label>Phone number<input name="recipient_phone" type="tel" maxlength="30" required></label><label>Address<input name="address_line" maxlength="250" required></label><label>City<input name="city" maxlength="80" required></label><label>State<input name="state" maxlength="80" required></label><label>Postcode<input name="postcode" maxlength="20" required></label><label>Country<input name="country" value="Malaysia" maxlength="80" required></label></div><div class="actions"><button type="submit" id="saveAddressButton">Save Address</button><button type="button" class="secondary" id="cancelAddressEdit">Clear</button></div></form></section></div>`;
+  const form = $("savedAddressForm");
+  form.onsubmit = e => { e.preventDefault(); act(async () => { const data = Object.fromEntries(new FormData(form)); const id = data.address_id; delete data.address_id; const result = id ? await api(`/addresses/${id}`, "PUT", data) : await api("/addresses", "POST", data); showPopup(id ? "Address Updated" : "Address Saved", result.message); await customerAddresses(); }); };
+  $("cancelAddressEdit").onclick = () => { form.reset(); form.elements.address_id.value = ""; $("addressFormTitle").textContent = "Add a New Address"; $("saveAddressButton").textContent = "Save Address"; };
+}
+async function editAddress(id) {
+  await act(async () => { const a = (await api("/addresses")).find(x => Number(x.address_id) === id); if (!a) throw Error("Address not found"); await customerAddresses(); const f = $("savedAddressForm"); Object.entries(a).forEach(([k,v]) => { if (f.elements[k]) f.elements[k].value = v ?? ""; }); f.elements.address_id.value = id; $("addressFormTitle").textContent = "Edit Address"; $("saveAddressButton").textContent = "Update Address"; f.scrollIntoView({behavior:"smooth",block:"start"}); });
+}
+async function setDefaultAddress(id) { await act(async () => { const r = await api(`/addresses/${id}/default`, "PUT", {}); showPopup("Default Address Updated", r.message); await customerAddresses(); }); }
+async function deleteAddress(id) { if (!confirm("Delete this saved address?")) return; await act(async () => { const r = await api(`/addresses/${id}`, "DELETE"); showPopup("Address Deleted", r.message); await customerAddresses(); }); }
 
 async function deleteCustomerAccount() {
   if (!confirm("Delete your customer account? This action cannot be undone. Historical orders will be retained.")) return;
@@ -546,7 +537,7 @@ async function cart() {
       items = items.flatMap(row => row === item ? (quantity ? [{ ...row, quantity }] : []) : [row]);
       updated = true;
       items = await api("/cart");
-      if ($("cartItems") === list) msg(quantity ? "Cart quantity updated." : "Item removed.");
+      if (quantity === 0 && $("cartItems") === list) msg("Item removed.");
     } catch (error) {
       if ($("cartItems") === list) msg(error.message, true);
     } finally {
@@ -570,9 +561,13 @@ async function cart() {
 
 async function checkout() {
   const [items, addresses] = await Promise.all([api('/cart'), api('/addresses')]);
+  if (!selectedAddressId || !addresses.some(a => String(a.address_id) === String(selectedAddressId))) {
+    const preferred = addresses.find(a => a.is_default);
+    selectedAddressId = preferred ? String(preferred.address_id) : '';
+  }
   if (location.hash !== '#checkout') return;
   view.innerHTML = '<p><a href="#cart">← Back to cart</a></p><h1>Checkout</h1>' +
-    `<div class="split"><section class="panel"><h2>1. Shipping address</h2><label>Saved delivery address<select id="address"><option value="">Select a delivery address</option>${addresses.map(a => `<option value="${esc(a.address_id)}" ${String(a.address_id) === String(selectedAddressId) ? 'selected' : ''}>${esc(a.recipient_name + ' — ' + a.address_line + ', ' + a.city)}</option>`).join('')}</select></label>${addresses.length ? '' : '<p>No saved delivery address.</p>'}<form id="addressForm"><h3>Add a delivery address</h3><label>Recipient name<input name="recipient_name" maxlength="100" required></label><label>Phone number<input name="recipient_phone" type="tel" maxlength="30" required></label><label>Address<input name="address_line" maxlength="250" required></label><label>City<input name="city" maxlength="80" required></label><label>State<input name="state" maxlength="80" required></label><label>Postcode<input name="postcode" maxlength="20" required></label><label>Country<input name="country" value="Malaysia" maxlength="80" required></label><button type="submit" class="secondary">Save Delivery Address</button></form><h2>2. Payment method</h2><p>Simulated payment — no real charge or card details.</p><label><input style="width:auto" type="checkbox" id="confirm" disabled> Confirm simulated payment</label></section><section class="panel"><h2>Your order</h2><div id="checkoutItems"></div><label>Promotion code<input id="code" maxlength="30"></label><div class="actions"><button id="applyPromo" class="secondary">Apply</button><button id="removePromo" class="secondary">Remove</button></div><div id="quote"></div><button id="placeOrder" disabled>Place order</button></section></div>`;
+    `<div class="split"><section class="panel"><h2>1. Shipping address</h2><label>Saved delivery address<select id="address"><option value="">Select a delivery address</option>${addresses.map(a => `<option value="${esc(a.address_id)}" ${String(a.address_id) === String(selectedAddressId) ? 'selected' : ''}>${esc(a.recipient_name + ' — ' + a.address_line + ', ' + a.city)}</option>`).join('')}</select></label>${addresses.length ? '' : '<p>No saved delivery address.</p>'}<details class="checkout-address-form"><summary>Add a delivery address</summary><form id="addressForm"><label>Recipient name<input name="recipient_name" maxlength="100" required></label><label>Phone number<input name="recipient_phone" type="tel" maxlength="30" required></label><label>Address<input name="address_line" maxlength="250" required></label><label>City<input name="city" maxlength="80" required></label><label>State<input name="state" maxlength="80" required></label><label>Postcode<input name="postcode" maxlength="20" required></label><label>Country<input name="country" value="Malaysia" maxlength="80" required></label><button type="submit" class="secondary">Save Delivery Address</button></form></details><h2>2. Payment method</h2><p>Simulated payment — no real charge or card details.</p><label><input style="width:auto" type="checkbox" id="confirm" disabled> Confirm simulated payment</label></section><section class="panel"><h2>Your order</h2><div id="checkoutItems"></div><label>Promotion code<input id="code" maxlength="30"></label><div class="actions"><button id="applyPromo" class="secondary">Apply</button><button id="removePromo" class="secondary">Remove</button></div><div id="quote"></div><button id="placeOrder" class="place-order-button" disabled>Place order</button></section></div>`;
   const code = $('code'), address = $('address'), confirm = $('confirm'),
     placeButton = $('placeOrder'), applyButton = $('applyPromo'), removeButton = $('removePromo'),
     quoteBox = $('quote'), itemBox = $('checkoutItems');
@@ -596,6 +591,62 @@ async function checkout() {
     placeButton.disabled = confirm.disabled || !confirm.checked;
     code.disabled = address.disabled = applyButton.disabled = removeButton.disabled = busy;
   }
+  function invalidate() {
+    revision++;
+    quote = null;
+    confirm.checked = false;
+    quoteBox.textContent = 'Apply or remove the promotion to refresh your total.';
+    sync();
+  }
+  async function refresh() {
+    invalidate();
+    const version = revision, requested = normalized();
+    busy = true; sync();
+    try {
+      const q = await api('/quote', 'POST', { code: requested });
+      if (!current() || version !== revision) return;
+      quote = q;
+      renderSummary(q.items);
+      quoteBox.innerHTML = line('Subtotal', money(q.subtotal)) + line('Discount', money(q.discount)) + line('Total', money(q.total));
+      msg('Review your total and confirm simulated payment.');
+    } catch (e) {
+      if (current()) msg(e.message, true);
+    } finally {
+      busy = false; if (current()) sync();
+    }
+  }
+  code.oninput = invalidate;
+  address.onchange = () => { selectedAddressId = address.value; confirm.checked = false; sync(); };
+  confirm.onchange = sync;
+  applyButton.onclick = refresh;
+  removeButton.onclick = () => { code.value = ''; return refresh(); };
+  placeButton.onclick = async () => {
+    if (busy || !quote || !confirm.checked || !address.value) return;
+    busy = true; sync();
+    try {
+      const r = await api('/orders', 'POST', {
+        code: normalized(), address_id: Number(address.value), confirm: true,
+        expected_total_cents: Math.round(quote.total * 100),
+        expected_quote: quote.signature
+      });
+      go('history');
+      showPopup('Order Successful!', r.message);
+    } catch (e) {
+      if (!current()) return;
+      if (e.status === 409) {
+        await refresh();
+        if (current()) msg('Order details changed. Review the updated total and confirm again.', true);
+      } else {
+        invalidate();
+        msg(e.message, true);
+      }
+    } finally {
+      busy = false; if (current()) sync();
+    }
+  };
+  renderSummary(items);
+  if (items.length) await refresh();
+  else sync();
 }
 async function orders(admin) {
   const data = await api("/orders");
@@ -614,8 +665,17 @@ async function detail(id) {
     const o = await api("/orders/" + id),
       steps = ["Pending", "Processing", "Shipped", "Delivered"],
       next = steps[steps.indexOf(o.status) + 1];
+    let recommendationSection = "";
+    if (user.role === "customer" && o.status !== "Cancelled") {
+      const purchasedIds = new Set(o.items.map((item) => Number(item.product_id)));
+      const products = await api("/products");
+      const recommendations = products.filter((product) =>
+        !purchasedIds.has(Number(product.product_id)) && Number(product.quantity) > 0
+      );
+      recommendationSection = `<section class="recommendation-section"><h3>You may also like</h3><p class="muted">A few other essentials from the FORME collection.</p>${recommendations.length ? `<div class="recommendation-grid">${recommendations.map((product) => `<article class="recommendation-card">${picture(product)}<h4>${esc(product.product_name)}</h4><strong>${money(product.price)}</strong><button class="secondary" onclick="go('product/${Number(product.product_id)}')">View product</button></article>`).join("")}</div>` : '<p class="muted">There are no other available products to recommend right now.</p>'}</section>`;
+    }
     $("detail").innerHTML =
-      `<h2>Order #FRM-${o.order_id}</h2><p>${esc(o.date)} · ${esc(o.status)}</p>${o.status === "Cancelled" ? '<p class="tag">Cancelled — stock restored</p>' : `<div class="timeline">${steps.map((s, i) => `<span class="${i <= steps.indexOf(o.status) ? "done" : ""}">${s}</span>`).join("")}</div>`}<h3>Items in this order</h3>${o.items.map((i) => line(esc(i.product_name) + " × " + i.quantity, money(i.unit_price * i.quantity))).join("")}<h3>Shipping address</h3><p>${esc(o.shipping_address_snapshot)}</p>${o.promotion_code_snapshot ? line("Promotion", esc(o.promotion_code_snapshot) + " (" + Number(o.promotion_percentage_snapshot) + "%)") : ""}${line("Discount", money(o.discount_amount ?? 0))}${line("Total", money(o.total_amount))}<div class="actions">${user.role === "admin" && steps.includes(o.status) && next ? `<button onclick="updateOrder(${id},'${next}')">Mark ${next}</button>` : ""}${["Pending", "Processing"].includes(o.status) ? `<button class="danger" onclick="cancelOrder(${id})">Cancel order</button>` : ""}</div>`;
+      `<h2>Order #FRM-${o.order_id}</h2><p>${esc(o.date)} · ${esc(o.status)}</p>${o.status === "Cancelled" ? '<p class="tag">Cancelled — stock restored</p>' : `<div class="timeline">${steps.map((s, i) => `<span class="${i <= steps.indexOf(o.status) ? "done" : ""}">${s}</span>`).join("")}</div>`}<h3>Items in this order</h3>${o.items.map((i) => line(esc(i.product_name) + " × " + i.quantity, money(i.unit_price * i.quantity))).join("")}<h3>Shipping address</h3><p>${esc(o.shipping_address_snapshot)}</p>${o.promotion_code_snapshot ? line("Promotion", esc(o.promotion_code_snapshot) + " (" + Number(o.promotion_percentage_snapshot) + "%)") : ""}${line("Discount", money(o.discount_amount ?? 0))}${line("Total", money(o.total_amount))}<div class="actions">${user.role === "admin" && steps.includes(o.status) && next ? `<button onclick="updateOrder(${id},'${next}')">Mark ${next}</button>` : ""}${["Pending", "Processing"].includes(o.status) ? `<button class="danger" onclick="cancelOrder(${id})">Cancel order</button>` : ""}</div>${recommendationSection}`;
   });
 }
 async function updateOrder(id, status) {
