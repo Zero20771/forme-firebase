@@ -1,5 +1,5 @@
 # FORME Firebase edition
-Uses existing HTML/CSS/JS UI, Express, Firebase Authentication and Cloud Firestore. No MySQL.
+Uses existing HTML/CSS/JS UI, Express, Firebase Authentication and Cloud Firestore. .
 
 1. Create a dedicated development project at https://console.firebase.google.com/.
 2. Authentication > Sign-in method > enable Email/Password.
